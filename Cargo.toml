@@ -24,7 +24,7 @@ smallvec = { version = "1.11", features = ["union", "const_generics"]}
 futures = "0.3"
 itertools = "0.15.0"
 parking_lot = "0.13"
-notify-debouncer-full = "0.7"
+notify-debouncer-full = "0.8.0"
 anyhow = "1"
 cached = "4"
 
