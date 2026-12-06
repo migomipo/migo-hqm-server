@@ -8,8 +8,7 @@ use crate::players::{
 };
 use crate::server::{GameObject, HQMTickHistory, ObjectExt, ServerSplit, SkaterLinks};
 use crate::{ServerConfiguration, ServerExit};
-use glam::Vec3;
-use glamx::Rot3;
+use glamx::Pose3;
 use std::borrow::Cow;
 use std::cmp::PartialEq;
 use std::rc::Rc;
@@ -204,12 +203,11 @@ impl GameContext<'_> {
         &mut self,
         player_id: PlayerId,
         team: Team,
-        pos: Vec3,
-        rot: Rot3,
+        pose: Pose3,
         keep_stick_position: bool,
     ) -> bool {
         self.skater_links()
-            .spawn_skater(player_id, team, pos, rot, keep_stick_position)
+            .spawn_skater(player_id, team, pose, keep_stick_position)
     }
 
     /// Moves a player off the ice. Returns false if the player was not on the ice.
@@ -650,6 +648,7 @@ mod tests {
     use super::*;
     use crate::server::HQMServerState;
     use crate::server::test_server::{chats, received};
+    use glam::Vec3;
 
     #[test]
     fn pucks_are_found_by_id_and_old_ids_do_not_match_new_pucks() {
@@ -660,10 +659,10 @@ mod tests {
             puck_counter: &mut puck_counter,
         };
         let first = object_view
-            .spawn_puck(Puck::new(Vec3::X, Rot3::IDENTITY))
+            .spawn_puck(Puck::new(Pose3::from_translation(Vec3::X)))
             .unwrap();
         let second = object_view
-            .spawn_puck(Puck::new(Vec3::Z, Rot3::IDENTITY))
+            .spawn_puck(Puck::new(Pose3::from_translation(Vec3::Z)))
             .unwrap();
         let ids: Vec<_> = object_view.pucks().map(|(id, _)| id).collect();
         assert_eq!(ids, [first, second]);
@@ -675,13 +674,21 @@ mod tests {
 
         assert!(object_view.remove_puck(first).is_some());
         let replacement = object_view
-            .spawn_puck(Puck::new(Vec3::Y, Rot3::IDENTITY))
+            .spawn_puck(Puck::new(Pose3::from_translation(Vec3::Y)))
             .unwrap();
         assert_eq!(replacement.index, first.index);
         assert_ne!(replacement, first);
         assert!(object_view.get_puck(first).is_none());
         assert!(object_view.remove_puck(first).is_none());
-        assert_eq!(object_view.get_puck(replacement).unwrap().body.pos, Vec3::Y);
+        assert_eq!(
+            object_view
+                .get_puck(replacement)
+                .unwrap()
+                .body
+                .pose
+                .translation,
+            Vec3::Y
+        );
     }
 
     #[test]
@@ -695,15 +702,13 @@ mod tests {
             .player_message_state
             .add_player("spectator", "127.0.0.1:2".parse().unwrap())
             .unwrap();
-        state.objects.spawn_puck(
-            Puck::new(Vec3::ZERO, Rot3::IDENTITY),
-            &mut state.puck_counter,
-        );
+        state
+            .objects
+            .spawn_puck(Puck::new(Pose3::IDENTITY), &mut state.puck_counter);
         assert!(state.skater_links().spawn_skater(
             on_ice,
             Team::Blue,
-            Vec3::X,
-            Rot3::IDENTITY,
+            Pose3::from_translation(Vec3::X),
             false
         ));
 
@@ -722,7 +727,7 @@ mod tests {
         }
 
         let skater = objects.skater(on_ice).unwrap();
-        assert_eq!(skater.body.pos, Vec3::X);
+        assert_eq!(skater.body.pose.translation, Vec3::X);
         assert_eq!(skater.body.linear_velocity, Vec3::Z);
         assert_eq!(objects.skaters().count(), 1);
     }

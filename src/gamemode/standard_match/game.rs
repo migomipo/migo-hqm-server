@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
-use glamx::Rot3;
+use glamx::Pose3;
 
 use crate::game::RinkSideOfLine::{BlueSide, RedSide};
 use crate::game::{PhysicsEvent, PlayerId, Puck, PuckId, RulesState, ScoreboardValues, Team};
@@ -539,7 +539,8 @@ impl Match {
         } else {
             Offside::Neutral
         };
-        ctx.objects.spawn_puck(Puck::new(puck_pos, Rot3::IDENTITY));
+        ctx.objects
+            .spawn_puck(Puck::new(Pose3::from_translation(puck_pos)));
         let mut started_goalies = HashSet::new();
         let mut red_players = Vec::new();
         let mut blue_players = Vec::new();
@@ -559,11 +560,11 @@ impl Match {
         assignments.extend(assign_team_positions(&blue_players, preferred_positions));
         for (id, team) in players {
             let position = assignments[&id];
-            let (pos, rot) = match team {
+            let pose = match team {
                 Team::Red => spot.red[position],
                 Team::Blue => spot.blue[position],
             };
-            ctx.spawn_skater(id, team, pos, rot, config.spawn_keep_stick_position);
+            ctx.spawn_skater(id, team, pose, config.spawn_keep_stick_position);
             if position == "G" {
                 started_goalies.insert(id);
             }
@@ -651,7 +652,7 @@ impl PlayingState {
     }
     fn side(ctx: &GameContext, puck: PuckId) -> RinkSide {
         ctx.objects.get_puck(puck).map_or(RinkSide::Lower, |p| {
-            if p.body.pos.x <= ctx.rink.width / 2.0 {
+            if p.body.pose.translation.x <= ctx.rink.width / 2.0 {
                 RinkSide::Lower
             } else {
                 RinkSide::Higher
@@ -1687,8 +1688,8 @@ mod tests {
             .add_player("teammate", "127.0.0.1:2".parse().unwrap())
             .unwrap();
         let mut ctx = server.context();
-        assert!(ctx.spawn_skater(player, Team::Red, Vec3::ZERO, Rot3::IDENTITY, false));
-        assert!(ctx.spawn_skater(teammate, Team::Red, Vec3::X, Rot3::IDENTITY, false));
+        assert!(ctx.spawn_skater(player, Team::Red, Pose3::IDENTITY, false));
+        assert!(ctx.spawn_skater(teammate, Team::Red, Pose3::from_translation(Vec3::X), false));
         let config = MatchConfiguration::default();
         let mut mode = StandardMatchGameMode::new(config, 5, SpawnPoint::Center);
         mode.state = StandardMatchState::Game(Match::start(&config, (0, 0)));
@@ -1713,8 +1714,8 @@ mod tests {
             config.spawn_player_altitude,
         );
         assert_eq!(
-            ctx.objects.skater(player).unwrap().body.pos,
-            spot.red["G"].0
+            ctx.objects.skater(player).unwrap().body.pose.translation,
+            spot.red["G"].translation
         );
     }
 
@@ -1743,15 +1744,13 @@ mod tests {
             assert!(ctx.spawn_skater(
                 red,
                 Team::Red,
-                at(red_line_z - offset),
-                Rot3::IDENTITY,
+                Pose3::from_translation(at(red_line_z - offset)),
                 false
             ));
             assert!(ctx.spawn_skater(
                 blue,
                 Team::Blue,
-                at(blue_line_z + offset),
-                Rot3::IDENTITY,
+                Pose3::from_translation(at(blue_line_z + offset)),
                 false
             ));
 
@@ -1776,7 +1775,7 @@ mod tests {
         let teammate = add_player(&mut server, "teammate", 2);
         let mut ctx = server.context();
         for player in [passer, teammate] {
-            assert!(ctx.spawn_skater(player, Team::Red, Vec3::ZERO, Rot3::IDENTITY, false));
+            assert!(ctx.spawn_skater(player, Team::Red, Pose3::IDENTITY, false));
         }
         let config = MatchConfiguration {
             offside: OffsideConfiguration::Delayed,
@@ -1898,7 +1897,7 @@ mod tests {
             (past_blue_line, blue_line_z - 3.0),
         ] {
             let pos = Vec3::new(15.0, 1.5, z);
-            assert!(ctx.spawn_skater(player, Team::Red, pos, Rot3::IDENTITY, false));
+            assert!(ctx.spawn_skater(player, Team::Red, Pose3::from_translation(pos), false));
         }
         let config = MatchConfiguration {
             twoline_pass: TwoLinePassConfiguration::Double,

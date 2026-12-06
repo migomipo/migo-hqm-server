@@ -10,8 +10,7 @@ use bytes::{BufMut, BytesMut};
 use futures::{SinkExt, StreamExt};
 use jiff::Timestamp;
 
-use glam::Vec3;
-use glamx::Rot3;
+use glamx::Pose3;
 use std::error::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
@@ -353,8 +352,7 @@ impl SkaterLinks<'_> {
         &mut self,
         player_id: PlayerId,
         team: Team,
-        pos: Vec3,
-        rot: Rot3,
+        pose: Pose3,
         keep_stick_position: bool,
     ) -> bool {
         let Some(player) = self.players.get_player(player_id) else {
@@ -368,12 +366,9 @@ impl SkaterLinks<'_> {
                 warn!(?player_id, "player skater assignment is invalid");
                 return false;
             };
-            let mut new_skater = SkaterObject::new(pos, rot, hand);
+            let mut new_skater = SkaterObject::new(pose, hand);
             if keep_stick_position {
-                let stick_pos_diff = skater.stick_pos - skater.body.pos;
-                let frame_change = rot * skater.body.rot.inverse();
-                new_skater.stick_pos = pos + frame_change * stick_pos_diff;
-                new_skater.stick_rot = frame_change * skater.stick_rot;
+                new_skater.stick_pose = skater.stick_pose_moved_to(&new_skater.body.pose);
                 new_skater.stick_placement = skater.stick_placement;
                 new_skater.stick_placement_delta = skater.stick_placement_delta;
             }
@@ -383,7 +378,7 @@ impl SkaterLinks<'_> {
                 .expect("player must exist while updating its skater")
                 .set_skater_team(team);
         } else {
-            let skater = SkaterObject::new(pos, rot, hand);
+            let skater = SkaterObject::new(pose, hand);
             let Some(object_slot) = self.objects.spawn_skater(player_id, skater) else {
                 return false;
             };
@@ -1837,6 +1832,7 @@ mod tests {
     use crate::gamemode::util::SpawnPoint;
     use crate::gamemode::warmup::PermanentWarmup;
     use crate::players::ServerPlayerData;
+    use glam::Vec3;
     use tokio_util::codec::Encoder;
 
     use crate::game::PhysicsEvent;
@@ -2058,13 +2054,11 @@ mod tests {
             .add_player("test", "127.0.0.1:12345".parse().unwrap())
             .unwrap();
 
-        assert!(state.skater_links().spawn_skater(
-            player_id,
-            Team::Red,
-            Vec3::ZERO,
-            Rot3::IDENTITY,
-            false
-        ));
+        assert!(
+            state
+                .skater_links()
+                .spawn_skater(player_id, Team::Red, Pose3::IDENTITY, false)
+        );
         let object_slot = state
             .player_message_state
             .players
@@ -2100,8 +2094,7 @@ mod tests {
                 ctx: &mut GameContext,
                 _events: &[PhysicsEvent],
             ) -> ScoreboardValues {
-                ctx.objects
-                    .spawn_puck(Puck::new(Vec3::ZERO, Rot3::IDENTITY));
+                ctx.objects.spawn_puck(Puck::new(Pose3::IDENTITY));
                 ScoreboardValues::default()
             }
         }
@@ -2128,9 +2121,13 @@ mod tests {
         let game_id = server.game_id;
 
         let mut ctx = server.context();
-        ctx.objects
-            .spawn_puck(Puck::new(Vec3::ZERO, Rot3::IDENTITY));
-        assert!(ctx.spawn_skater(player_id, Team::Red, Vec3::X, Rot3::IDENTITY, false));
+        ctx.objects.spawn_puck(Puck::new(Pose3::IDENTITY));
+        assert!(ctx.spawn_skater(
+            player_id,
+            Team::Red,
+            Pose3::from_translation(Vec3::X),
+            false
+        ));
         ctx.messages.add_server_chat_message("before");
         ctx.new_game();
         ctx.messages.add_server_chat_message("after");
@@ -2176,7 +2173,7 @@ mod tests {
         let start = [red, blue].map(|id| received(&state.player_message_state.players, id).len());
 
         let links = &mut state.skater_links();
-        assert!(links.spawn_skater(red, Team::Red, Vec3::ZERO, Rot3::IDENTITY, false));
+        assert!(links.spawn_skater(red, Team::Red, Pose3::IDENTITY, false));
         links
             .messages
             .add_goal_message(links.players, Team::Red, Some(red), None);
@@ -2255,8 +2252,7 @@ mod tests {
 
             fn game_started(&mut self, ctx: &mut GameContext) {
                 self.started += 1;
-                ctx.objects
-                    .spawn_puck(Puck::new(Vec3::ZERO, Rot3::IDENTITY));
+                ctx.objects.spawn_puck(Puck::new(Pose3::IDENTITY));
             }
 
             fn game_ended(&mut self, ctx: &mut GameContext, reason: GameEndReason) {
@@ -2382,19 +2378,16 @@ mod tests {
             fn game_started(&mut self, ctx: &mut GameContext) {
                 let skating = ctx.add_bot("skating", BotLifetime::Game).unwrap();
                 let standing = ctx.add_bot("standing", BotLifetime::Game).unwrap();
-                let rot = Rot3::IDENTITY;
                 assert!(ctx.spawn_skater(
                     skating,
                     Team::Red,
-                    Vec3::new(10.0, 1.5, 30.0),
-                    rot,
+                    Pose3::translation(10.0, 1.5, 30.0),
                     false
                 ));
                 assert!(ctx.spawn_skater(
                     standing,
                     Team::Red,
-                    Vec3::new(20.0, 1.5, 30.0),
-                    rot,
+                    Pose3::translation(20.0, 1.5, 30.0),
                     false
                 ));
                 self.skating = Some(skating);
@@ -2411,7 +2404,7 @@ mod tests {
         }
 
         fn distance_moved(ctx: &GameContext, bot: PlayerId, start: Vec3) -> f32 {
-            let pos = ctx.objects.skater(bot).unwrap().body.pos;
+            let pos = ctx.objects.skater(bot).unwrap().body.pose.translation;
             (pos - start).with_y(0.0).length()
         }
 
@@ -2525,8 +2518,7 @@ mod tests {
 
             fn game_started(&mut self, ctx: &mut GameContext) {
                 self.events.push("started".to_owned());
-                ctx.objects
-                    .spawn_puck(Puck::new(Vec3::ZERO, Rot3::IDENTITY));
+                ctx.objects.spawn_puck(Puck::new(Pose3::IDENTITY));
             }
 
             fn game_ended(&mut self, _ctx: &mut GameContext, reason: GameEndReason) {
@@ -2584,7 +2576,7 @@ mod tests {
         let bot = ctx.add_bot("bot", BotLifetime::Server).unwrap();
         let benched_bot = ctx.add_bot("benched", BotLifetime::Server).unwrap();
         for (player, team) in [(red, Team::Red), (blue, Team::Blue), (bot, Team::Red)] {
-            assert!(ctx.spawn_skater(player, team, Vec3::ZERO, Rot3::IDENTITY, false));
+            assert!(ctx.spawn_skater(player, team, Pose3::IDENTITY, false));
         }
         t.take_messages(red);
         t.take_messages(blue);

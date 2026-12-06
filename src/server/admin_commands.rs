@@ -608,10 +608,26 @@ mod tests {
         t.take_messages(admin);
         t.tick();
         let start = |t: &mut TestServer<PermanentWarmup>| {
-            t.ctx().objects.pucks().next().unwrap().1.body.pos
+            t.ctx()
+                .objects
+                .pucks()
+                .next()
+                .unwrap()
+                .1
+                .body
+                .pose
+                .translation
         };
         let puck_start = start(&mut t);
-        t.ctx().objects.pucks_mut().next().unwrap().1.body.pos = Vec3::new(5.0, 1.0, 5.0);
+        t.ctx()
+            .objects
+            .pucks_mut()
+            .next()
+            .unwrap()
+            .1
+            .body
+            .pose
+            .translation = Vec3::new(5.0, 1.0, 5.0);
         t.chat(admin, "/reset");
         // The new game puts the warmup puck back where it starts.
         let puck = start(&mut t);

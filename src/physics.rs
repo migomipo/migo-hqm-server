@@ -8,7 +8,7 @@ use crate::players::PlayerListExt;
 use crate::server::{GameObject, HQMServer};
 use arrayvec::ArrayVec;
 use glam::{EulerRot, Vec2, Vec3};
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 use smallvec::SmallVec;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8, PI};
 use std::iter::FromIterator;
@@ -43,7 +43,7 @@ impl HQMServer {
                     players.push((*player_id, skater, &player.input))
                 }
                 GameObject::Puck(puck_id, puck) => {
-                    let old_pos = puck.body.pos;
+                    let old_pos = puck.body.pose.translation;
                     pucks.push((*puck_id, puck, old_pos));
                 }
             }
@@ -81,15 +81,14 @@ impl HQMServer {
                         }
                     }
                 }
-                let stick_v = p1.stick_pos - p2.stick_pos;
+                let stick_v = p1.stick_pose.translation - p2.stick_pose.translation;
                 let stick_distance = stick_v.length();
                 if stick_distance < 0.25 {
                     let stick_overlap = 0.25 - stick_distance;
                     let normal = stick_v.normalize();
-                    let mut force = 0.125 * stick_overlap * normal
+                    let force = 0.125 * stick_overlap * normal
                         + 0.25 * (p2.stick_velocity - p1.stick_velocity);
-                    if force.dot(normal) > 0.0 {
-                        limit_friction(&mut force, normal, 0.01);
+                    if let Some(force) = friction_limited(force, normal, 0.01) {
                         let force = 0.5 * force;
                         p1.stick_velocity += 0.5 * force;
                         p2.stick_velocity -= 0.5 * force;
@@ -116,9 +115,7 @@ impl HQMServer {
                 let scaled = scale * puck.body.linear_velocity.normalize();
                 puck.body.linear_velocity -= scaled;
             }
-            if puck.body.angular_velocity.length() > 1.0 / 65536.0 {
-                puck.body.rot = Rot3::from_scaled_axis(puck.body.angular_velocity) * puck.body.rot;
-            }
+            puck.body.integrate_rotation();
 
             puck_detection(puck, *puck_index, *old_puck_pos, &self.rink, &mut events);
         }
@@ -137,11 +134,11 @@ fn update_sticks_and_pucks(
 ) {
     for i in 0..10 {
         for (_, player, _) in players.iter_mut() {
-            player.stick_pos += 0.1 * player.stick_velocity;
+            player.stick_pose.translation += 0.1 * player.stick_velocity;
         }
 
         for (puck_index, puck, _) in pucks.iter_mut() {
-            puck.body.pos += 0.1 * puck.body.linear_velocity;
+            puck.body.pose.translation += 0.1 * puck.body.linear_velocity;
 
             let puck_linear_velocity_before = puck.body.linear_velocity;
             let puck_angular_velocity_before = puck.body.angular_velocity;
@@ -161,7 +158,7 @@ fn update_sticks_and_pucks(
             }
             for (player_index, player, _) in players.iter_mut() {
                 let old_stick_velocity = player.stick_velocity;
-                if (puck.body.pos - player.stick_pos).length() < 1.0 {
+                if (puck.body.pose.translation - player.stick_pose.translation).length() < 1.0 {
                     let puck_vertices =
                         puck_vertices.get_or_insert_with(|| puck.get_puck_vertices());
                     let has_touched = do_puck_stick_forces(
@@ -180,8 +177,9 @@ fn update_sticks_and_pucks(
                     }
                 }
             }
-            let near_red_net = is_near_net(puck.body.pos, puck.radius, &rink.red_net);
-            let near_blue_net = is_near_net(puck.body.pos, puck.radius, &rink.blue_net);
+            let near_red_net = is_near_net(puck.body.pose.translation, puck.radius, &rink.red_net);
+            let near_blue_net =
+                is_near_net(puck.body.pose.translation, puck.radius, &rink.blue_net);
             let red_net_collision = near_red_net
                 && do_puck_post_forces(
                     puck,
@@ -256,8 +254,11 @@ fn update_stick(
         SkaterHand::Right => 1.0,
         SkaterHand::Left => -1.0,
     };
-    player.stick_rot = {
-        let stick_pos_local = player.body.rot.inverse() * (player.stick_pos - player.body.pos)
+    player.stick_pose.rotation = {
+        let stick_pos_local = player
+            .body
+            .pose
+            .inverse_transform_point(player.stick_pose.translation)
             - Vec3::new(-0.375 * mul, -0.5, -0.125);
 
         let current_azimuth = stick_pos_local[0].atan2(-stick_pos_local[2]);
@@ -265,7 +266,7 @@ fn update_stick(
             .atan2((stick_pos_local[0].powi(2) + stick_pos_local[2].powi(2)).sqrt());
         let stick_angle = replace_nan(input.stick_angle, 0.0).clamp(-1.0, 1.0) * FRAC_PI_4;
 
-        player.body.rot
+        player.body.pose.rotation
             * Rot3::from_euler(
                 EulerRot::YXY,
                 -current_azimuth,
@@ -275,7 +276,7 @@ fn update_stick(
             * Rot3::from_axis_angle(Vec3::new(0.0, 0.6, 0.8), stick_angle)
     };
 
-    let intended_stick_rotation = player.body.rot
+    let intended_stick_rotation = player.body.pose.rotation
         * Rot3::from_euler(
             EulerRot::YXZ,
             -player.stick_placement[0],
@@ -283,8 +284,7 @@ fn update_stick(
             0.0,
         );
 
-    let stick_grip_position =
-        player.body.pos + (player.body.rot * Vec3::new(-0.375 * mul, 0.5, -0.125));
+    let stick_grip_position = player.body.pose * Vec3::new(-0.375 * mul, 0.5, -0.125);
     let mut intended_stick_position =
         stick_grip_position + intended_stick_rotation * (1.75 * Vec3::NEG_Z);
     if intended_stick_position[1] < 0.0 {
@@ -293,11 +293,11 @@ fn update_stick(
 
     let speed_at_stick_pos = speed_of_point_including_rotation(
         intended_stick_position,
-        player.body.pos,
+        player.body.pose.translation,
         linear_velocity_before,
         angular_velocity_before,
     );
-    let stick_force = 0.125 * (intended_stick_position - player.stick_pos)
+    let stick_force = 0.125 * (intended_stick_position - player.stick_pose.translation)
         + 0.5 * (speed_at_stick_pos - player.stick_velocity);
 
     player.stick_velocity += 0.996 * stick_force;
@@ -306,11 +306,10 @@ fn update_stick(
         .apply_acceleration_to_object(-0.004 * stick_force, intended_stick_position);
 
     if let Some((overlap, normal)) =
-        collision_between_sphere_and_rink(player.stick_pos, 0.09375, rink)
+        collision_between_sphere_and_rink(player.stick_pose.translation, 0.09375, rink)
     {
-        let mut n = overlap * 0.25 * normal - 0.5 * player.stick_velocity;
-        if n.dot(normal) > 0.0 {
-            limit_friction(&mut n, normal, 0.1);
+        let n = overlap * 0.25 * normal - 0.5 * player.stick_velocity;
+        if let Some(n) = friction_limited(n, normal, 0.1) {
             player.stick_velocity += n;
         }
     }
@@ -327,22 +326,22 @@ fn update_player(
     let linear_velocity_before = player.body.linear_velocity;
     let angular_velocity_before = player.body.angular_velocity;
 
-    player.body.pos += player.body.linear_velocity;
+    player.body.pose.translation += player.body.linear_velocity;
     player.body.linear_velocity[1] -= physics_config.gravity;
     for collision_ball in player.collision_balls.iter_mut() {
         collision_ball.velocity *= 0.999;
         collision_ball.pos += &collision_ball.velocity;
         collision_ball.velocity[1] -= physics_config.gravity;
     }
-    let feet_pos = player.body.pos - player.body.rot * (player.height * Vec3::Y);
+    let feet_pos = player.feet_position();
     if feet_pos[1] < 0.0 {
         // If feet is below ground
         let fwbw_from_client = replace_nan(input.fwbw, 0.0).clamp(-1.0, 1.0);
         if fwbw_from_client != 0.0 {
             let mut skate_direction = if fwbw_from_client > 0.0 {
-                player.body.rot * Vec3::NEG_Z // Which direction do we want to accelerate in
+                player.body.pose.rotation * Vec3::NEG_Z // Which direction do we want to accelerate in
             } else {
-                player.body.rot * Vec3::Z
+                player.body.pose.rotation * Vec3::Z
             };
             let max_acceleration = if player.body.linear_velocity.dot(skate_direction) < 0.0 {
                 physics_config.player_deceleration // If we're accelerating against the current direction of movement
@@ -378,7 +377,7 @@ fn update_player(
     // Turn player
     let turn = replace_nan(input.turn, 0.0).clamp(-1.0, 1.0);
     if input.shift() {
-        let mut velocity_direction = player.body.rot * Vec3::X; // Axis pointing towards the side (left, right? I forgot)
+        let mut velocity_direction = player.body.pose.rotation * Vec3::X; // Axis pointing towards the side (left, right? I forgot)
         velocity_direction[1] = 0.0;
         velocity_direction = velocity_direction.normalize(); // Remove Y axis, so a vector in the X-Z plane
 
@@ -390,17 +389,16 @@ fn update_player(
         player.body.linear_velocity +=
             velocity_adjustment.clamp_length_max(physics_config.player_shift_acceleration);
         let turn_change =
-            (turn * physics_config.player_shift_turning) * (player.body.rot * Vec3::Y);
+            (turn * physics_config.player_shift_turning) * (player.body.pose.rotation * Vec3::Y);
         player.body.angular_velocity += turn_change;
     } else {
         // Regular turn, so let's just turn the player around its Y axis
-        let turn_change = (-turn * physics_config.player_turning) * (player.body.rot * Vec3::Y);
+        let turn_change =
+            (-turn * physics_config.player_turning) * (player.body.pose.rotation * Vec3::Y);
         player.body.angular_velocity += turn_change;
     }
 
-    if player.body.angular_velocity.length() > 1.0 / 65536.0 {
-        player.body.rot = Rot3::from_scaled_axis(player.body.angular_velocity) * player.body.rot;
-    }
+    player.body.integrate_rotation();
     adjust_head_body_rot(
         &mut player.head_rot,
         replace_nan(input.head_rot, 0.0).clamp(-7.0 * FRAC_PI_8, 7.0 * FRAC_PI_8),
@@ -410,18 +408,18 @@ fn update_player(
         replace_nan(input.body_rot, 0.0).clamp(-FRAC_PI_2, FRAC_PI_2),
     );
     for (collision_ball_index, collision_ball) in player.collision_balls.iter_mut().enumerate() {
-        let mut new_rot = player.body.rot;
+        let mut ball_pose = player.body.pose;
         if collision_ball_index == 1 || collision_ball_index == 2 || collision_ball_index == 5 {
-            new_rot *=
+            ball_pose *=
                 Rot3::from_euler(EulerRot::YXZ, -player.head_rot * 0.5, -player.body_rot, 0.0);
         }
-        let intended_collision_ball_pos = player.body.pos + (new_rot * collision_ball.offset);
+        let intended_collision_ball_pos = ball_pose * collision_ball.offset;
         // With head and body rotations and offset, calculate where each ball is "supposed to be"
         let collision_pos_diff = intended_collision_ball_pos - collision_ball.pos;
 
         let speed = speed_of_point_including_rotation(
             intended_collision_ball_pos,
-            player.body.pos,
+            player.body.pose.translation,
             linear_velocity_before,
             angular_velocity_before,
         );
@@ -447,7 +445,7 @@ fn update_player(
         player.height = (player.height + 0.125).min(0.75);
     }
 
-    let feet_pos = player.body.pos - player.body.rot * (player.height * Vec3::Y);
+    let feet_pos = player.feet_position();
     let mut touches_ice = false;
     if feet_pos[1] < 0.0 {
         // Makes players bounce up if their feet get below the ice
@@ -461,7 +459,7 @@ fn update_player(
             } else {
                 (Vec3::Z, 1.2) // If not shift, then usual forwards/backwards movement
             };
-            let direction = player.body.rot * axis;
+            let direction = player.body.pose.rotation * axis;
             let direction = Vec3::new(direction.x, 0.0, direction.z).normalize();
 
             let mut acceleration = ice_spring_force.reject_from(direction);
@@ -473,7 +471,7 @@ fn update_player(
             touches_ice = true;
         }
     }
-    if player.body.pos[1] < 0.5 && player.body.linear_velocity.length() < 0.025 {
+    if player.body.pose.translation[1] < 0.5 && player.body.linear_velocity.length() < 0.025 {
         player.body.linear_velocity[1] += 0.00055555555; // Extra speed boost upwards if body is low (fallen?) and the speed is slow
         touches_ice = true;
     }
@@ -484,13 +482,13 @@ fn update_player(
 
         if !input.shift() {
             // If we're turning and not shift-turning, we want to lean while turning depending on speed
-            let axis = player.body.rot * Vec3::Z;
+            let axis = player.body.pose.rotation * Vec3::Z;
             let fraction_of_max_speed =
                 player.body.linear_velocity.dot(axis) / physics_config.max_player_speed;
             intended_up = intended_up.rotate_axis(axis, 0.225 * turn * fraction_of_max_speed);
         }
 
-        let rotation1 = (player.body.rot * Vec3::Y).cross(intended_up);
+        let rotation1 = (player.body.pose.rotation * Vec3::Y).cross(intended_up);
         if let Some(rotation1_direction) = rotation1.try_normalize() {
             let angular_change = 0.008333333 * rotation1
                 - 0.25
@@ -525,9 +523,8 @@ fn apply_collisions(
             match *collision_event {
                 Collision::PlayerRink((i, ib), overlap, normal) => {
                     let original_velocity = original_ball_velocities[i][ib];
-                    let mut new = overlap * 0.03125 * normal - 0.25 * original_velocity;
-                    if new.dot(normal) > 0.0 {
-                        limit_friction(&mut new, normal, 0.01);
+                    let new = overlap * 0.03125 * normal - 0.25 * original_velocity;
+                    if let Some(new) = friction_limited(new, normal, 0.01) {
                         let (_, skater, _) = &mut players[i];
                         let ball = &mut skater.collision_balls[ib];
                         ball.velocity += new;
@@ -537,10 +534,9 @@ fn apply_collisions(
                     let original_velocity1 = original_ball_velocities[i][ib];
                     let original_velocity2 = original_ball_velocities[j][jb];
 
-                    let mut new =
+                    let new =
                         overlap * 0.125 * normal + 0.25 * (original_velocity2 - original_velocity1);
-                    if new.dot(normal) > 0.0 {
-                        limit_friction(&mut new, normal, 0.01);
+                    if let Some(new) = friction_limited(new, normal, 0.01) {
                         let (_, skater1, _) = &players[i];
                         let (_, skater2, _) = &players[j];
                         let mass1 = skater1.collision_balls[ib].mass;
@@ -566,7 +562,7 @@ fn puck_detection(
     rink: &Rink,
     events: &mut PhysicsEventList,
 ) {
-    let puck_pos = puck.body.pos;
+    let puck_pos = puck.body.pose.translation;
 
     fn check_lines(
         puck_index: PuckId,
@@ -719,19 +715,18 @@ fn do_puck_net_forces(
 ) -> bool {
     let mut res = false;
     if let Some((overlap_pos, overlap, normal)) =
-        collision_between_sphere_and_net(puck.body.pos, puck.radius, net)
+        collision_between_sphere_and_net(puck.body.pose.translation, puck.radius, net)
     {
         res = true;
         let vertex_velocity = speed_of_point_including_rotation(
             overlap_pos,
-            puck.body.pos,
+            puck.body.pose.translation,
             puck_linear_velocity,
             puck_angular_velocity,
         );
-        let mut puck_force = 0.5 * overlap * normal - 0.5 * vertex_velocity;
+        let puck_force = 0.5 * overlap * normal - 0.5 * vertex_velocity;
 
-        if normal.dot(puck_force) > 0.0 {
-            limit_friction(&mut puck_force, normal, 0.5);
+        if let Some(puck_force) = friction_limited(puck_force, normal, 0.5) {
             puck.body
                 .apply_acceleration_to_object(puck_force, overlap_pos);
             puck.body.linear_velocity *= 0.9875;
@@ -749,20 +744,20 @@ fn do_puck_post_forces(
 ) -> bool {
     let mut res = false;
     for post in net.posts.iter() {
-        let collision = collision_between_sphere_and_post(puck.body.pos, puck.radius, post);
+        let collision =
+            collision_between_sphere_and_post(puck.body.pose.translation, puck.radius, post);
         if let Some((overlap, normal)) = collision {
             res = true;
-            let p = puck.body.pos - puck.radius * normal;
+            let p = puck.body.pose.translation - puck.radius * normal;
             let vertex_velocity = speed_of_point_including_rotation(
                 p,
-                puck.body.pos,
+                puck.body.pose.translation,
                 puck_linear_velocity,
                 puck_angular_velocity,
             );
-            let mut puck_force = overlap * 0.125 * normal - 0.25 * vertex_velocity;
+            let puck_force = overlap * 0.125 * normal - 0.25 * vertex_velocity;
 
-            if normal.dot(puck_force) > 0.0 {
-                limit_friction(&mut puck_force, normal, 0.2);
+            if let Some(puck_force) = friction_limited(puck_force, normal, 0.2) {
                 puck.body.apply_acceleration_to_object(puck_force, p);
             }
         }
@@ -781,24 +776,22 @@ fn do_puck_stick_forces(
     let mut res = false;
     for puck_vertex in puck_vertices.iter().copied() {
         let col = collision_between_puck_vertex_and_stick(
-            puck.body.pos,
+            puck.body.pose.translation,
             puck_vertex,
-            player.stick_pos,
-            player.stick_rot,
+            &player.stick_pose,
         );
         if let Some((dot, normal)) = col {
             res = true;
             let puck_vertex_speed = speed_of_point_including_rotation(
                 puck_vertex,
-                puck.body.pos,
+                puck.body.pose.translation,
                 puck_linear_velocity,
                 puck_angular_velocity,
             );
 
-            let mut puck_force =
+            let puck_force =
                 dot * 0.125 * 0.5 * normal + 0.125 * (stick_velocity - puck_vertex_speed);
-            if puck_force.dot(normal) > 0.0 {
-                limit_friction(&mut puck_force, normal, 0.5);
+            if let Some(mut puck_force) = friction_limited(puck_force, normal, 0.5) {
                 player.stick_velocity -= 0.25 * puck_force;
                 puck_force *= 0.75;
                 puck.body
@@ -822,14 +815,13 @@ fn do_puck_rink_forces(
         if let Some((overlap, normal)) = c {
             let vertex_velocity = speed_of_point_including_rotation(
                 vertex,
-                puck.body.pos,
+                puck.body.pose.translation,
                 puck_linear_velocity,
                 puck_angular_velocity,
             );
-            let mut puck_force = 0.125 * 0.125 * (overlap * 0.5 * normal - vertex_velocity);
+            let puck_force = 0.125 * 0.125 * (overlap * 0.5 * normal - vertex_velocity);
 
-            if normal.dot(puck_force) > 0.0 {
-                limit_friction(&mut puck_force, normal, friction);
+            if let Some(puck_force) = friction_limited(puck_force, normal, friction) {
                 puck.body.apply_acceleration_to_object(puck_force, vertex);
             }
         }
@@ -915,16 +907,13 @@ fn collision_between_sphere_and_post(
 fn collision_between_puck_vertex_and_stick(
     puck_pos: Vec3,
     puck_vertex: Vec3,
-    stick_pos: Vec3,
-    stick_rot: Rot3,
+    stick_pose: &Pose3,
 ) -> Option<(f32, Vec3)> {
     let half_size = Vec3::new(0.03125, 0.125, 0.25); // stick_size * 0.5
 
-    let rot_inv = stick_rot.inverse();
-
     // Transform both points into stick local space
-    let local_origin = rot_inv * (puck_pos - stick_pos);
-    let local_vertex = rot_inv * (puck_vertex - stick_pos);
+    let local_origin = stick_pose.inverse_transform_point(puck_pos);
+    let local_vertex = stick_pose.inverse_transform_point(puck_vertex);
 
     let diff = local_vertex - local_origin;
 
@@ -961,7 +950,7 @@ fn collision_between_puck_vertex_and_stick(
                                     a
                                 });
                             // Transform normal back to world space
-                            let world_normal = stick_rot * local_normal;
+                            let world_normal = stick_pose.transform_vector(local_normal);
                             min_intersection = intersection;
                             res = Some((overlap, world_normal));
                         }
@@ -1027,6 +1016,17 @@ fn adjust_head_body_rot(rot: &mut f32, input_rot: f32) {
         }
     } else {
         *rot += 0.06666667;
+    }
+}
+
+/// Applies [limit_friction] to `force`, or returns `None` if `force` does not push along `normal`,
+/// such as when it would pull an object into the surface it touches.
+fn friction_limited(mut force: Vec3, normal: Vec3, d: f32) -> Option<Vec3> {
+    if force.dot(normal) > 0.0 {
+        limit_friction(&mut force, normal, d);
+        Some(force)
+    } else {
+        None
     }
 }
 

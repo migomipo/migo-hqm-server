@@ -146,8 +146,7 @@ fn owned_skater(owners: &SkaterOwners, player_id: PlayerId) -> Option<(ObjectSlo
 mod tests {
     use std::collections::BTreeMap;
 
-    use glam::Vec3;
-    use glamx::Rot3;
+    use glamx::Pose3;
 
     use crate::game::{PlayerId, PlayerIndex, Team};
     use crate::server::test_server::{EmptyGameMode, Received, TestServer};
@@ -182,7 +181,7 @@ mod tests {
     fn spawn(t: &mut TestServer<EmptyGameMode>, player_id: PlayerId, team: Team) {
         assert!(
             t.ctx()
-                .spawn_skater(player_id, team, Vec3::ZERO, Rot3::IDENTITY, false)
+                .spawn_skater(player_id, team, Pose3::IDENTITY, false)
         );
     }
 

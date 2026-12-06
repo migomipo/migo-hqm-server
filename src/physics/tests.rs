@@ -20,7 +20,7 @@ impl Sim {
     }
 
     /// Adds a player and spawns their skater.
-    fn skater(&mut self, team: Team, pos: Vec3, rot: Rot3) -> PlayerId {
+    fn skater(&mut self, team: Team, pose: Pose3) -> PlayerId {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.next_port));
         self.next_port += 1;
         let player_id = self
@@ -32,20 +32,20 @@ impl Sim {
         assert!(
             self.server
                 .context()
-                .spawn_skater(player_id, team, pos, rot, false)
+                .spawn_skater(player_id, team, pose, false)
         );
         player_id
     }
 
     /// Spawns a skater and lets it settle on the ice.
-    fn settled_skater(&mut self, pos: Vec3, rot: Rot3) -> PlayerId {
-        let player_id = self.skater(Team::Red, pos, rot);
+    fn settled_skater(&mut self, pose: Pose3) -> PlayerId {
+        let player_id = self.skater(Team::Red, pose);
         self.steps(200);
         player_id
     }
 
     fn puck(&mut self, pos: Vec3, velocity: Vec3) -> PuckId {
-        let mut puck = Puck::new(pos, Rot3::IDENTITY);
+        let mut puck = Puck::new(Pose3::from_translation(pos));
         puck.body.linear_velocity = velocity;
         self.server.context().objects.spawn_puck(puck).unwrap()
     }
@@ -148,7 +148,7 @@ const CROUCH_KEY: u32 = 0x2;
 
 /// The direction a skater faces, flattened to the ice.
 fn facing(skater: &SkaterObject) -> Vec3 {
-    let forward = skater.body.rot * Vec3::NEG_Z;
+    let forward = skater.body.pose.rotation * Vec3::NEG_Z;
     Vec3::new(forward.x, 0.0, forward.z).normalize()
 }
 
@@ -472,8 +472,7 @@ fn a_puck_vertex_inside_the_stick_is_pushed_out_the_side_it_came_from() {
     let (overlap, normal) = collision_between_puck_vertex_and_stick(
         Vec3::new(0.1, 0.0, 0.0),
         Vec3::new(0.02, 0.0, 0.0),
-        Vec3::ZERO,
-        Rot3::IDENTITY,
+        &Pose3::IDENTITY,
     )
     .unwrap();
     assert!((overlap - 0.01125).abs() < 1e-6, "{overlap}");
@@ -485,8 +484,7 @@ fn a_puck_vertex_outside_the_stick_does_not_touch_it() {
     let collision = collision_between_puck_vertex_and_stick(
         Vec3::new(0.1, 0.0, 0.0),
         Vec3::new(0.05, 0.0, 0.0),
-        Vec3::ZERO,
-        Rot3::IDENTITY,
+        &Pose3::IDENTITY,
     );
     assert!(collision.is_none());
 }
@@ -494,12 +492,11 @@ fn a_puck_vertex_outside_the_stick_does_not_touch_it() {
 #[test]
 fn the_stick_collision_follows_the_rotation_of_the_stick() {
     let rot = Rot3::from_rotation_y(FRAC_PI_2);
-    let stick_pos = Vec3::new(3.0, 0.0, 3.0);
+    let stick_pose = Pose3::from_parts(Vec3::new(3.0, 0.0, 3.0), rot);
     let (_, normal) = collision_between_puck_vertex_and_stick(
-        stick_pos + rot * Vec3::new(0.1, 0.0, 0.0),
-        stick_pos + rot * Vec3::new(0.02, 0.0, 0.0),
-        stick_pos,
-        rot,
+        stick_pose * Vec3::new(0.1, 0.0, 0.0),
+        stick_pose * Vec3::new(0.02, 0.0, 0.0),
+        &stick_pose,
     )
     .unwrap();
     assert_close(normal, rot * Vec3::X, 1e-6);
@@ -507,15 +504,15 @@ fn the_stick_collision_follows_the_rotation_of_the_stick() {
 
 #[test]
 fn puck_vertices_are_on_the_rim_and_faces_of_the_puck() {
-    let mut puck = Puck::new(
+    let mut puck = Puck::new(Pose3::from_parts(
         Vec3::new(5.0, 1.0, 7.0),
         Rot3::from_rotation_x(0.4) * Rot3::from_rotation_y(1.1),
-    );
-    puck.body.pos = Vec3::new(5.0, 1.0, 7.0);
+    ));
+    puck.body.pose.translation = Vec3::new(5.0, 1.0, 7.0);
     let vertices = puck.get_puck_vertices();
     let mut heights = [0; 3];
     for vertex in vertices {
-        let local = puck.body.rot.inverse() * (vertex - puck.body.pos);
+        let local = puck.body.pose.inverse_transform_point(vertex);
         let rim_distance = Vec2::new(local.x, local.z).length();
         assert!((rim_distance - puck.radius).abs() < 1e-5, "{local:?}");
         let height = [-puck.height, 0.0, puck.height]
@@ -526,7 +523,7 @@ fn puck_vertices_are_on_the_rim_and_faces_of_the_puck() {
     }
     assert_eq!(heights, [16, 16, 16]);
     let center = vertices.iter().sum::<Vec3>() / 48.0;
-    assert_close(center, puck.body.pos, 1e-5);
+    assert_close(center, puck.body.pose.translation, 1e-5);
 }
 
 // Pucks
@@ -540,7 +537,7 @@ fn a_puck_in_the_air_falls_with_gravity() {
     let body = &sim.get_puck(puck).body;
     assert!((body.linear_velocity.y + gravity).abs() < 1e-8);
     // The puck moves in ten substeps, which round a little at this height
-    assert!((body.pos.y - (5.0 - gravity)).abs() < 1e-5);
+    assert!((body.pose.translation.y - (5.0 - gravity)).abs() < 1e-5);
 }
 
 #[test]
@@ -550,12 +547,12 @@ fn a_dropped_puck_comes_to_rest_on_the_ice() {
     sim.steps(300);
     let body = &sim.get_puck(puck).body;
     assert!(
-        (body.pos.y - RESTING_PUCK_HEIGHT).abs() < 0.002,
+        (body.pose.translation.y - RESTING_PUCK_HEIGHT).abs() < 0.002,
         "{:?}",
-        body.pos
+        body.pose.translation
     );
     assert!(body.linear_velocity.length() < 1e-3);
-    assert_close(body.rot * Vec3::Y, Vec3::Y, 1e-3);
+    assert_close(body.pose.rotation * Vec3::Y, Vec3::Y, 1e-3);
 }
 
 #[test]
@@ -569,7 +566,11 @@ fn a_sliding_puck_slows_down_in_a_straight_line() {
         let speed = body.linear_velocity.z;
         assert!(0.0 < speed && speed < last_speed, "{speed} {last_speed}");
         last_speed = speed;
-        assert!((body.pos.x - 15.0).abs() < 1e-4, "{:?}", body.pos);
+        assert!(
+            (body.pose.translation.x - 15.0).abs() < 1e-4,
+            "{:?}",
+            body.pose.translation
+        );
     }
 }
 
@@ -600,18 +601,22 @@ fn a_puck_bounces_off_the_boards() {
     let mut min_x = f32::MAX;
     for _ in 0..100 {
         sim.step();
-        min_x = min_x.min(sim.get_puck(puck).body.pos.x);
+        min_x = min_x.min(sim.get_puck(puck).body.pose.translation.x);
     }
     let body = &sim.get_puck(puck).body;
     assert!(body.linear_velocity.x > 0.0, "{:?}", body.linear_velocity);
-    assert!(body.pos.x > puck_radius(), "{:?}", body.pos);
+    assert!(
+        body.pose.translation.x > puck_radius(),
+        "{:?}",
+        body.pose.translation
+    );
     // Pucks only collide with the rink at the start of a step, so a puck can move up to one
     // step's travel into the boards before it bounces
     assert!(min_x > -0.2, "{min_x}");
 }
 
 fn puck_radius() -> f32 {
-    Puck::new(Vec3::ZERO, Rot3::IDENTITY).radius
+    Puck::new(Pose3::IDENTITY).radius
 }
 
 #[test]
@@ -626,7 +631,7 @@ fn pucks_stay_inside_the_rink() {
     for step in 0..2000 {
         sim.step();
         for puck in sim.pucks() {
-            let pos = puck.body.pos;
+            let pos = puck.body.pose.translation;
             assert!(pos.is_finite(), "step {step}: {pos:?}");
             // The boards and the ice push back like springs, and only the vertices of a puck
             // touch them, so a puck can sink in a bit, the most at the first fast bounces
@@ -636,10 +641,10 @@ fn pucks_stay_inside_the_rink() {
     }
     for puck in sim.pucks() {
         assert_eq!(
-            distance_outside_rink(puck.body.pos),
+            distance_outside_rink(puck.body.pose.translation),
             0.0,
             "{:?}",
-            puck.body.pos
+            puck.body.pose.translation
         );
     }
 }
@@ -654,7 +659,7 @@ fn a_spinning_puck_keeps_a_valid_rotation() {
         sim.get_puck_mut(puck).body.angular_velocity = velocity;
         sim.steps(50);
     }
-    let rot = sim.get_puck(puck).body.rot;
+    let rot = sim.get_puck(puck).body.pose.rotation;
     assert!((rot.length() - 1.0).abs() < 1e-4, "{}", rot.length());
 }
 
@@ -668,7 +673,7 @@ fn a_puck_shot_into_the_blue_net_enters_it_and_stays_in_front_of_its_back() {
     let mut min_z = f32::MAX;
     for _ in 0..300 {
         events.extend(sim.step());
-        min_z = min_z.min(sim.get_puck(puck).body.pos.z);
+        min_z = min_z.min(sim.get_puck(puck).body.pose.translation.z);
     }
     assert!(entered_net(&events, Team::Blue));
     assert!(touched_net(&events, Team::Blue));
@@ -686,7 +691,7 @@ fn a_puck_shot_into_the_red_net_enters_it() {
     let mut max_z = f32::MIN;
     for _ in 0..300 {
         events.extend(sim.step());
-        max_z = max_z.max(sim.get_puck(puck).body.pos.z);
+        max_z = max_z.max(sim.get_puck(puck).body.pose.translation.z);
     }
     assert!(entered_net(&events, Team::Red));
     assert!(!entered_net(&events, Team::Blue));
@@ -713,8 +718,12 @@ fn a_puck_shot_at_a_post_bounces_back_out() {
     assert!(!entered_net(&events, Team::Blue));
     // The post takes most of the speed, but the puck rolls back out
     let body = &sim.get_puck(puck).body;
-    assert!(body.pos.z > 5.0, "{:?}", body.pos);
-    assert!((body.pos.x - 16.5).abs() < 1e-4, "{:?}", body.pos);
+    assert!(body.pose.translation.z > 5.0, "{:?}", body.pose.translation);
+    assert!(
+        (body.pose.translation.x - 16.5).abs() < 1e-4,
+        "{:?}",
+        body.pose.translation
+    );
 }
 
 #[test]
@@ -725,7 +734,7 @@ fn a_puck_shot_at_the_back_of_the_net_stays_out() {
     let mut max_z = f32::MIN;
     for _ in 0..300 {
         events.extend(sim.step());
-        max_z = max_z.max(sim.get_puck(puck).body.pos.z);
+        max_z = max_z.max(sim.get_puck(puck).body.pose.translation.z);
     }
     assert!(touched_net(&events, Team::Blue));
     assert!(!entered_net(&events, Team::Blue));
@@ -738,7 +747,7 @@ fn a_puck_dropped_on_the_roof_of_the_net_stays_on_top() {
     let mut sim = Sim::new();
     let puck = sim.puck(Vec3::new(15.0, 2.0, 3.6), Vec3::ZERO);
     let events = sim.steps(300);
-    let pos = sim.get_puck(puck).body.pos;
+    let pos = sim.get_puck(puck).body.pose.translation;
     assert!(touched_net(&events, Team::Blue));
     assert!(!entered_net(&events, Team::Blue));
     assert!(pos.y > 1.0, "{pos:?}");
@@ -772,8 +781,8 @@ fn shots_at_the_two_nets_behave_the_same_way() {
             for event in red.step() {
                 red_events.insert(format!("{event:?}"));
             }
-            let blue_pos = blue.get_puck(blue_puck).body.pos;
-            let red_pos = red.get_puck(red_puck).body.pos;
+            let blue_pos = blue.get_puck(blue_puck).body.pose.translation;
+            let red_pos = red.get_puck(red_puck).body.pose.translation;
             assert_close(turned(blue_pos), red_pos, 0.1);
         }
         assert_eq!(blue_events, red_events, "from {start:?}");
@@ -849,7 +858,7 @@ fn a_puck_that_stops_on_a_line_has_reached_but_not_passed_it() {
         line_events(&events),
         ["PuckReachedCenterLine { team: Red }"]
     );
-    let z = sim.get_puck(puck).body.pos.z;
+    let z = sim.get_puck(puck).body.pose.translation.z;
     assert!((30.5..30.775).contains(&z), "{z}");
 }
 
@@ -858,22 +867,22 @@ fn a_puck_that_stops_on_a_line_has_reached_but_not_passed_it() {
 #[test]
 fn a_skater_settles_upright_on_the_ice() {
     let mut sim = Sim::new();
-    let player = sim.skater(Team::Red, Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.skater(Team::Red, Pose3::translation(15.0, 1.5, 30.5));
     sim.steps(300);
     let skater = sim.get_skater(player);
     assert!(
-        (0.4..0.8).contains(&skater.body.pos.y),
+        (0.4..0.8).contains(&skater.body.pose.translation.y),
         "{:?}",
-        skater.body.pos
+        skater.body.pose.translation
     );
-    assert!((skater.body.rot * Vec3::Y).y > 0.99);
+    assert!((skater.body.pose.rotation * Vec3::Y).y > 0.99);
     assert!(skater.body.linear_velocity.length() < 0.005);
 }
 
 #[test]
 fn skating_forward_reaches_but_does_not_pass_the_top_speed() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 50.0), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 50.0));
     sim.input(player).fwbw = 1.0;
     let max_speed = sim.server.physics_config.max_player_speed;
     for _ in 0..400 {
@@ -890,7 +899,7 @@ fn skating_forward_reaches_but_does_not_pass_the_top_speed() {
 #[test]
 fn skating_backward_moves_the_other_way() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     sim.input(player).fwbw = -1.0;
     sim.steps(200);
     let skater = sim.get_skater(player);
@@ -901,7 +910,7 @@ fn skating_backward_moves_the_other_way() {
 fn turning_turns_the_skater_to_either_side() {
     for (turn, side) in [(1.0, 1.0), (-1.0, -1.0)] {
         let mut sim = Sim::new();
-        let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+        let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
         sim.input(player).turn = turn;
         sim.steps(100);
         let facing = facing(sim.get_skater(player));
@@ -913,13 +922,13 @@ fn turning_turns_the_skater_to_either_side() {
 #[test]
 fn shift_turning_moves_the_skater_sideways() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     let input = sim.input(player);
     input.keys = SHIFT_KEY;
     input.turn = 1.0;
     sim.steps(100);
     let skater = sim.get_skater(player);
-    let sideways = skater.body.rot * Vec3::X;
+    let sideways = skater.body.pose.rotation * Vec3::X;
     let velocity = skater.body.linear_velocity;
     assert!(velocity.dot(sideways) > 0.01, "{velocity:?}");
     assert!(velocity.dot(sideways) > velocity.dot(facing(skater)).abs());
@@ -928,7 +937,7 @@ fn shift_turning_moves_the_skater_sideways() {
 #[test]
 fn a_skater_is_stopped_by_the_boards() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 5.0), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 5.0));
     sim.input(player).fwbw = 1.0;
     for step in 0..600 {
         sim.step();
@@ -938,23 +947,34 @@ fn a_skater_is_stopped_by_the_boards() {
     }
     // The stick reaches the boards first, so the skater stops a little away from them
     let skater = sim.get_skater(player);
-    assert!(skater.body.pos.z < 2.0, "{:?}", skater.body.pos);
-    assert!(skater.stick_pos.z > 0.0, "{:?}", skater.stick_pos);
+    assert!(
+        skater.body.pose.translation.z < 2.0,
+        "{:?}",
+        skater.body.pose.translation
+    );
+    assert!(
+        skater.stick_pose.translation.z > 0.0,
+        "{:?}",
+        skater.stick_pose.translation
+    );
 }
 
 #[test]
 fn skaters_skating_into_each_other_do_not_pass_through_each_other() {
     let mut sim = Sim::new();
-    let a = sim.skater(Team::Red, Vec3::new(15.0, 1.5, 35.0), Rot3::IDENTITY);
-    let b = sim.skater(Team::Blue, Vec3::new(15.1, 1.5, 26.0), HALF_TURN_Y);
+    let a = sim.skater(Team::Red, Pose3::translation(15.0, 1.5, 35.0));
+    let b = sim.skater(
+        Team::Blue,
+        Pose3::from_parts(Vec3::new(15.1, 1.5, 26.0), HALF_TURN_Y),
+    );
     sim.steps(200);
     sim.input(a).fwbw = 1.0;
     sim.input(b).fwbw = 1.0;
     let mut min_distance = f32::MAX;
     for _ in 0..400 {
         sim.step();
-        let a_pos = sim.get_skater(a).body.pos;
-        let b_pos = sim.get_skater(b).body.pos;
+        let a_pos = sim.get_skater(a).body.pose.translation;
+        let b_pos = sim.get_skater(b).body.pose.translation;
         min_distance = min_distance.min(Vec2::new(a_pos.x - b_pos.x, a_pos.z - b_pos.z).length());
     }
     assert!(min_distance > 0.3, "{min_distance}");
@@ -963,22 +983,23 @@ fn skaters_skating_into_each_other_do_not_pass_through_each_other() {
 #[test]
 fn skaters_bump_each_other_apart() {
     let mut sim = Sim::new();
-    let a = sim.skater(Team::Red, Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
-    let b = sim.skater(Team::Blue, Vec3::new(15.0, 1.5, 30.2), Rot3::IDENTITY);
+    let a = sim.skater(Team::Red, Pose3::translation(15.0, 1.5, 30.5));
+    let b = sim.skater(Team::Blue, Pose3::translation(15.0, 1.5, 30.2));
     sim.steps(100);
     let distance = sim
         .get_skater(a)
         .body
-        .pos
-        .distance(sim.get_skater(b).body.pos);
+        .pose
+        .translation
+        .distance(sim.get_skater(b).body.pose.translation);
     assert!(distance > 0.4, "{distance}");
 }
 
 #[test]
 fn a_skater_jumps_once_per_key_press() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
-    let rest_y = sim.get_skater(player).body.pos.y;
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
+    let rest_y = sim.get_skater(player).body.pose.translation.y;
     sim.input(player).keys = JUMP_KEY;
     let mut jumps = 0;
     let mut max_y = rest_y;
@@ -989,7 +1010,7 @@ fn a_skater_jumps_once_per_key_press() {
         if skater.body.linear_velocity.y - before > 0.02 {
             jumps += 1;
         }
-        max_y = max_y.max(skater.body.pos.y);
+        max_y = max_y.max(skater.body.pose.translation.y);
     }
     assert_eq!(jumps, 1);
     assert!(max_y > rest_y + 0.2, "{rest_y} {max_y}");
@@ -1006,17 +1027,17 @@ fn a_skater_jumps_once_per_key_press() {
 #[test]
 fn crouching_lowers_the_skater_and_standing_up_raises_it_again() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
-    let standing_y = sim.get_skater(player).body.pos.y;
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
+    let standing_y = sim.get_skater(player).body.pose.translation.y;
     sim.input(player).keys = CROUCH_KEY;
     sim.steps(100);
     let skater = sim.get_skater(player);
     assert_eq!(skater.height, 0.25);
     // A skater who is low and slow is pushed up a little, so it does not sink all the way
     assert!(
-        skater.body.pos.y < standing_y - 0.05,
+        skater.body.pose.translation.y < standing_y - 0.05,
         "{:?}",
-        skater.body.pos
+        skater.body.pose.translation
     );
 
     sim.input(player).keys = 0;
@@ -1029,7 +1050,7 @@ fn crouching_lowers_the_skater_and_standing_up_raises_it_again() {
 #[test]
 fn the_stick_placement_follows_the_input_within_its_limits() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     sim.input(player).stick = Vec2::new(5.0, 5.0);
     sim.steps(300);
     let placement = sim.get_skater(player).stick_placement;
@@ -1050,7 +1071,7 @@ fn the_stick_placement_follows_the_input_within_its_limits() {
 #[test]
 fn the_stick_moves_a_limited_amount_per_step() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     sim.input(player).stick = Vec2::new(FRAC_PI_2, 0.0);
     let mut last = sim.get_skater(player).stick_placement_delta;
     for _ in 0..50 {
@@ -1064,14 +1085,14 @@ fn the_stick_moves_a_limited_amount_per_step() {
 #[test]
 fn the_stick_does_not_go_through_the_ice() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     let input = sim.input(player);
     input.stick = Vec2::new(0.0, -5.0 * PI / 16.0);
     input.body_rot = FRAC_PI_2;
     input.keys = CROUCH_KEY;
     for step in 0..300 {
         sim.step();
-        let stick_pos = sim.get_skater(player).stick_pos;
+        let stick_pos = sim.get_skater(player).stick_pose.translation;
         assert!(stick_pos.y > -0.05, "step {step}: {stick_pos:?}");
     }
 }
@@ -1081,11 +1102,14 @@ fn left_and_right_handed_skaters_hold_the_stick_on_opposite_sides() {
     let mut sides = vec![];
     for hand in [SkaterHand::Right, SkaterHand::Left] {
         let mut sim = Sim::new();
-        let player = sim.skater(Team::Red, Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+        let player = sim.skater(Team::Red, Pose3::translation(15.0, 1.5, 30.5));
         sim.get_skater_mut(player).hand = hand;
         sim.steps(200);
         let skater = sim.get_skater(player);
-        let local = skater.body.rot.inverse() * (skater.stick_pos - skater.body.pos);
+        let local = skater
+            .body
+            .pose
+            .inverse_transform_point(skater.stick_pose.translation);
         sides.push(local.x);
     }
     assert!(sides[0] < -0.1 && sides[1] > 0.1, "{sides:?}");
@@ -1094,9 +1118,9 @@ fn left_and_right_handed_skaters_hold_the_stick_on_opposite_sides() {
 #[test]
 fn a_stick_swinging_through_a_puck_touches_and_moves_it() {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     // With the stick straight ahead, the blade rests on the ice where the puck will be put
-    let puck_pos = sim.get_skater(player).stick_pos;
+    let puck_pos = sim.get_skater(player).stick_pose.translation;
     sim.input(player).stick = Vec2::new(-1.0, 0.0);
     sim.steps(100);
     let puck = sim.sliding_puck(puck_pos.x, puck_pos.z, Vec3::ZERO);
@@ -1106,14 +1130,14 @@ fn a_stick_swinging_through_a_puck_touches_and_moves_it() {
         event,
         PhysicsEvent::PuckTouch { player: p, puck: q } if *p == player && *q == puck
     )));
-    let moved = sim.get_puck(puck).body.pos - puck_pos;
+    let moved = sim.get_puck(puck).body.pose.translation - puck_pos;
     assert!(Vec2::new(moved.x, moved.z).length() > 0.3, "{moved:?}");
 }
 
 #[test]
 fn a_stick_away_from_the_puck_does_not_touch_it() {
     let mut sim = Sim::new();
-    sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     sim.sliding_puck(20.0, 30.5, Vec3::ZERO);
     let events = sim.steps(100);
     assert!(
@@ -1128,7 +1152,7 @@ fn a_stick_away_from_the_puck_does_not_touch_it() {
 /// Runs a skater and a puck with the given input for a while, and returns the resulting state.
 fn run_with_input(input: PlayerInput) -> String {
     let mut sim = Sim::new();
-    let player = sim.settled_skater(Vec3::new(15.0, 1.5, 30.5), Rot3::IDENTITY);
+    let player = sim.settled_skater(Pose3::translation(15.0, 1.5, 30.5));
     sim.sliding_puck(15.3, 29.0, Vec3::ZERO);
     *sim.input(player) = input;
     sim.steps(200);

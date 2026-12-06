@@ -1,7 +1,7 @@
 use crate::game::{HALF_TURN_Y, PlayerId, PlayerIndex, Puck, Rink, Team};
 use crate::gamemode::GameContext;
 use glam::Vec3;
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -42,11 +42,11 @@ impl TeamSelection {
     /// Moves players to and from teams based on their input, and returns the number of players on
     /// each team and who left the ice.
     ///
-    /// `coords` gives the spawn position and rotation for the n-th player joining a team this tick.
+    /// `coords` gives the spawn pose for the n-th player joining a team this tick.
     pub fn update(
         &mut self,
         ctx: &mut GameContext,
-        coords: impl Fn(&Rink, Team, usize) -> (Vec3, Rot3),
+        coords: impl Fn(&Rink, Team, usize) -> Pose3,
     ) -> TeamUpdate {
         let mut red_player_count = 0;
         let mut blue_player_count = 0;
@@ -91,9 +91,9 @@ impl TeamSelection {
                         break;
                     }
 
-                    let (pos, rot) = coords(ctx.rink, team, i);
+                    let pose = coords(ctx.rink, team, i);
 
-                    if !ctx.spawn_skater(player_id, team, pos, rot, false) {
+                    if !ctx.spawn_skater(player_id, team, pose, false) {
                         break;
                     }
                     info!("{} ({}) has joined team {:?}", player_name, player_id, team);
@@ -196,7 +196,8 @@ pub fn spawn_warmup_pucks(ctx: &mut GameContext, count: usize, altitude: f32) {
     let first_x = width / 2.0 - 0.4 * count.saturating_sub(1) as f32;
     for index in 0..count {
         let pos = Vec3::new(first_x + 0.8 * index as f32, altitude, length / 2.0);
-        ctx.objects.spawn_puck(Puck::new(pos, Rot3::IDENTITY));
+        ctx.objects
+            .spawn_puck(Puck::new(Pose3::from_translation(pos)));
     }
 }
 
@@ -206,32 +207,32 @@ pub enum SpawnPoint {
     Bench,
 }
 
-pub fn get_spawnpoint(rink: &Rink, team: Team, spawn_point: SpawnPoint) -> (Vec3, Rot3) {
+pub fn get_spawnpoint(rink: &Rink, team: Team, spawn_point: SpawnPoint) -> Pose3 {
     match team {
         Team::Red => match spawn_point {
             SpawnPoint::Center => {
                 let z = (rink.length / 2.0) + 3.0;
                 let pos = Vec3::new(rink.width / 2.0, 2.0, z);
-                (pos, Rot3::IDENTITY)
+                Pose3::from_translation(pos)
             }
             SpawnPoint::Bench => {
                 let z = (rink.length / 2.0) + 4.0;
                 let pos = Vec3::new(0.5, 2.0, z);
                 let rot = Rot3::from_rotation_y(3.0 * FRAC_PI_2);
-                (pos, rot)
+                Pose3::from_parts(pos, rot)
             }
         },
         Team::Blue => match spawn_point {
             SpawnPoint::Center => {
                 let z = (rink.length / 2.0) - 3.0;
                 let pos = Vec3::new(rink.width / 2.0, 2.0, z);
-                (pos, HALF_TURN_Y)
+                Pose3::from_parts(pos, HALF_TURN_Y)
             }
             SpawnPoint::Bench => {
                 let z = (rink.length / 2.0) - 4.0;
                 let pos = Vec3::new(0.5, 2.0, z);
                 let rot = Rot3::from_rotation_y(3.0 * FRAC_PI_2);
-                (pos, rot)
+                Pose3::from_parts(pos, rot)
             }
         },
     }

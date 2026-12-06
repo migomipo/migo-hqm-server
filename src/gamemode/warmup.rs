@@ -97,7 +97,7 @@ mod tests {
             let offsets: Vec<f32> = ctx
                 .objects
                 .pucks()
-                .map(|(_, puck)| puck.body.pos.x - center_x)
+                .map(|(_, puck)| puck.body.pose.translation.x - center_x)
                 .collect();
             assert_eq!(offsets.len(), pucks);
             assert!(offsets.iter().sum::<f32>().abs() < 1e-4, "{offsets:?}");

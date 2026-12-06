@@ -2,7 +2,7 @@
 //! skaters, moving the puck and listening to chat.
 
 use glam::Vec3;
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 
 use crate::ServerExit;
 use crate::game::{HALF_TURN_Y, PhysicsEvent, PlayerId, ScoreboardValues, Team};
@@ -169,7 +169,8 @@ impl MatchGame {
         self.tick_until(1000, |game| {
             game.server_objects().all(|object| match object {
                 crate::server::GameObject::Skater(_, skater) => {
-                    skater.body.pos.y < 1.0 && skater.body.linear_velocity.y.abs() < 0.001
+                    skater.body.pose.translation.y < 1.0
+                        && skater.body.linear_velocity.y.abs() < 0.001
                 }
                 crate::server::GameObject::Puck(..) => true,
             })
@@ -269,8 +270,8 @@ impl MatchGame {
             .objects
             .skater_mut(player)
             .expect("player is on the ice");
-        let y = skater.body.pos.y;
-        skater.teleport(Vec3::new(x, y, z), rot);
+        let y = skater.body.pose.translation.y;
+        skater.teleport(Pose3::from_parts(Vec3::new(x, y, z), rot));
     }
 
     /// Moves every skater out of the way, to the boards at the red end.
@@ -285,7 +286,7 @@ impl MatchGame {
         self.server_objects()
             .find_map(|object| match object {
                 crate::server::GameObject::Skater(id, skater) if *id == player => {
-                    Some(skater.body.pos)
+                    Some(skater.body.pose.translation)
                 }
                 _ => None,
             })
@@ -299,7 +300,7 @@ impl MatchGame {
     pub(crate) fn pucks(&self) -> Vec<Vec3> {
         self.server_objects()
             .filter_map(|object| match object {
-                crate::server::GameObject::Puck(_, puck) => Some(puck.body.pos),
+                crate::server::GameObject::Puck(_, puck) => Some(puck.body.pose.translation),
                 _ => None,
             })
             .collect()
@@ -313,7 +314,7 @@ impl MatchGame {
             .pucks_mut()
             .next()
             .expect("a puck is on the ice");
-        puck.body.pos = pos;
+        puck.body.pose.translation = pos;
         puck.body.linear_velocity = velocity;
         puck.body.angular_velocity = Vec3::ZERO;
     }
@@ -334,7 +335,7 @@ impl MatchGame {
         for attempt in 0..20 {
             let skater = self.t.ctx().objects.skater(player).unwrap().clone();
             let side = if attempt % 2 == 0 { 1.0 } else { -1.0 };
-            let pos = skater.stick_pos + skater.stick_rot * Vec3::new(side * 0.12, 0.0, 0.0);
+            let pos = skater.stick_pose * Vec3::new(side * 0.12, 0.0, 0.0);
             self.set_puck(pos, Vec3::ZERO);
             self.tick();
             if self.touched(player) {

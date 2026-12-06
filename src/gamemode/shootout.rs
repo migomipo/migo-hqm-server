@@ -1,5 +1,5 @@
 use glam::Vec3;
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 
 use crate::game::{HALF_TURN_Y, Puck, PuckId, ScoreboardValues, Team};
 use crate::game::{PhysicsEvent, PlayerId, RulesState};
@@ -186,7 +186,9 @@ impl AttackState {
         let width = ctx.rink.width;
 
         let puck_pos = Vec3::new(width / 2.0, 1.0, length / 2.0);
-        let puck = ctx.objects.spawn_puck(Puck::new(puck_pos, Rot3::IDENTITY));
+        let puck = ctx
+            .objects
+            .spawn_puck(Puck::new(Pose3::from_translation(puck_pos)));
 
         let mut red_players = vec![];
         let mut blue_players = vec![];
@@ -228,7 +230,12 @@ impl AttackState {
                 let side = Vec3::new(-1.5 * dist, 0.0, 0.0);
                 pos += attacking_rot * side;
             }
-            ctx.spawn_skater(player_id, team, pos, attacking_rot, false);
+            ctx.spawn_skater(
+                player_id,
+                team,
+                Pose3::from_parts(pos, attacking_rot),
+                false,
+            );
         }
         for (index, player_id) in defending_players.into_iter().enumerate() {
             let mut pos = goalie_pos;
@@ -238,7 +245,12 @@ impl AttackState {
                 let side = Vec3::new(-1.5 * dist, 0.0, 0.0);
                 pos += defending_rot * side;
             }
-            ctx.spawn_skater(player_id, defending_team, pos, defending_rot, false);
+            ctx.spawn_skater(
+                player_id,
+                defending_team,
+                Pose3::from_parts(pos, defending_rot),
+                false,
+            );
         }
         Self {
             time: ATTEMPT_TIME,
@@ -311,7 +323,7 @@ impl AttackState {
         let Some(puck) = self.puck.and_then(|puck| ctx.objects.get_puck(puck)) else {
             return ShootoutTransition::Continue;
         };
-        let progress = (puck.body.pos - center_pos).dot(normal);
+        let progress = (puck.body.pose.translation - center_pos).dot(normal);
         if !self.no_more_touch && progress > self.progress {
             self.progress = progress;
             ShootoutTransition::Continue
@@ -529,7 +541,8 @@ impl GameMode for ShootoutGameMode {
 
         let pos = Vec3::new(width / 2.0, 1.5, length / 2.0);
         let rot = Rot3::IDENTITY;
-        ctx.objects.spawn_puck(Puck::new(pos, rot));
+        ctx.objects
+            .spawn_puck(Puck::new(Pose3::from_parts(pos, rot)));
     }
 
     fn before_player_exit(
@@ -700,9 +713,9 @@ mod tests {
         let mut ctx = t.ctx();
         let center_x = ctx.rink.width / 2.0;
         let defender = ctx.objects.skater_mut(blue).unwrap();
-        defender.teleport(Vec3::new(1.0, 1.5, 5.0), Rot3::IDENTITY);
+        defender.teleport(Pose3::translation(1.0, 1.5, 5.0));
         let (_, puck) = ctx.objects.pucks_mut().next().unwrap();
-        puck.body.pos = Vec3::new(center_x, 0.5, 15.0);
+        puck.body.pose.translation = Vec3::new(center_x, 0.5, 15.0);
         puck.body.linear_velocity = Vec3::new(0.0, 0.0, -0.3);
         t.tick_until(500, attempt_over);
         assert_eq!(

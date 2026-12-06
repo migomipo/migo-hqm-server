@@ -203,7 +203,7 @@ mod tests {
     use crate::game::Puck;
     use crate::server::test_server::TestServer;
     use glam::Vec3;
-    use glamx::Rot3;
+    use glamx::Pose3;
     use test_game::MatchGame;
 
     #[test]
@@ -218,8 +218,7 @@ mod tests {
         t.mode.state = StandardMatchState::Game(Match::in_game_over_break(&config, (2, 1), 1));
         let mut ctx = t.ctx();
         ctx.objects.remove_all_pucks();
-        ctx.objects
-            .spawn_puck(Puck::new(Vec3::ZERO, Rot3::IDENTITY));
+        ctx.objects.spawn_puck(Puck::new(Pose3::IDENTITY));
 
         t.tick();
 

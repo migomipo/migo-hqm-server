@@ -4,7 +4,7 @@ use crate::game::RinkSideOfLine::{BlueSide, On, RedSide};
 use crate::game::RulesState::Regular;
 use crate::protocol::{PuckPacket, SkaterPacket};
 use glam::{Vec2, Vec3};
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 use std::f32::consts::PI;
 use std::fmt;
 use std::fmt::{Display, Formatter};
@@ -166,7 +166,7 @@ pub(crate) struct RinkNet {
 }
 
 impl RinkNet {
-    fn new(pos: Vec3, rot: Rot3) -> Self {
+    fn new(pose: Pose3) -> Self {
         let front_width = 3.0;
         let back_width = 2.5;
         let front_half_width = front_width / 2.0;
@@ -185,14 +185,14 @@ impl RinkNet {
             back_lower_left,
             back_lower_right,
         ) = (
-            pos + rot * Vec3::new(-front_half_width, height, 0.0),
-            pos + rot * Vec3::new(front_half_width, height, 0.0),
-            pos + rot * Vec3::new(-front_half_width, 0.0, 0.0),
-            pos + rot * Vec3::new(front_half_width, 0.0, 0.0),
-            pos + rot * Vec3::new(-back_half_width, height, -upper_depth),
-            pos + rot * Vec3::new(back_half_width, height, -upper_depth),
-            pos + rot * Vec3::new(-back_half_width, 0.0, -lower_depth),
-            pos + rot * Vec3::new(back_half_width, 0.0, -lower_depth),
+            pose * Vec3::new(-front_half_width, height, 0.0),
+            pose * Vec3::new(front_half_width, height, 0.0),
+            pose * Vec3::new(-front_half_width, 0.0, 0.0),
+            pose * Vec3::new(front_half_width, 0.0, 0.0),
+            pose * Vec3::new(-back_half_width, height, -upper_depth),
+            pose * Vec3::new(back_half_width, height, -upper_depth),
+            pose * Vec3::new(-back_half_width, 0.0, -lower_depth),
+            pose * Vec3::new(back_half_width, 0.0, -lower_depth),
         );
 
         let posts = vec![
@@ -254,9 +254,9 @@ impl RinkNet {
             bounds_max,
             left_post: front_lower_left,
             right_post: front_lower_right,
-            normal: rot * Vec3::Z,
-            left_post_inside: rot * Vec3::X,
-            right_post_inside: rot * Vec3::NEG_X,
+            normal: pose.rotation * Vec3::Z,
+            left_post_inside: pose.rotation * Vec3::X,
+            right_post_inside: pose.rotation * Vec3::NEG_X,
         }
     }
 }
@@ -332,11 +332,11 @@ impl Rink {
         let center_z = length / 2.0;
         let blue_zone_blueline_z = blue_line_distance_mid;
 
-        let blue_net = RinkNet::new(Vec3::new(center_x, 0.0, goal_line_distance), Rot3::IDENTITY);
-        let red_net = RinkNet::new(
+        let blue_net = RinkNet::new(Pose3::translation(center_x, 0.0, goal_line_distance));
+        let red_net = RinkNet::new(Pose3::from_parts(
             Vec3::new(center_x, 0.0, length - goal_line_distance),
             HALF_TURN_Y,
-        );
+        ));
 
         let red_zone_blue_line = RinkLine {
             z: red_zone_blueline_z,
@@ -368,9 +368,9 @@ impl Rink {
 /// Represents a physical body (both players and pucks) with a position, rotation and linear and angular velocities.
 #[derive(Debug, Clone)]
 pub struct PhysicsBody {
-    pub pos: Vec3,              // Measured in meters
-    pub linear_velocity: Vec3,  // Measured in meters per hundred of a second
-    pub rot: Rot3,              // Rotation matrix
+    /// Position (measured in meters) and rotation.
+    pub pose: Pose3,
+    pub linear_velocity: Vec3, // Measured in meters per hundred of a second
     pub angular_velocity: Vec3, // Measured in radians per hundred of a second
     pub(crate) inv_moment_of_inertia: Vec3,
 }
@@ -378,10 +378,18 @@ pub struct PhysicsBody {
 impl PhysicsBody {
     pub fn apply_acceleration_to_object(&mut self, change: Vec3, point: Vec3) {
         self.linear_velocity += change;
-        let lever = point - self.pos;
+        let lever = point - self.pose.translation;
         let torque = lever.cross(change);
-        self.angular_velocity +=
-            self.rot * ((self.rot.inverse() * torque) * self.inv_moment_of_inertia);
+        self.angular_velocity += self.pose.transform_vector(
+            self.pose.inverse_transform_vector(torque) * self.inv_moment_of_inertia,
+        );
+    }
+
+    /// Turns the body by its angular velocity for one step, unless the angular velocity is tiny.
+    pub(crate) fn integrate_rotation(&mut self) {
+        if self.angular_velocity.length() > 1.0 / 65536.0 {
+            self.pose.rotation = Rot3::from_scaled_axis(self.angular_velocity) * self.pose.rotation;
+        }
     }
 }
 
@@ -394,12 +402,10 @@ impl PhysicsBody {
 #[derive(Debug, Clone)]
 pub struct SkaterObject {
     pub body: PhysicsBody,
-    /// Stick position in absolute space, measured in meters.
-    pub stick_pos: Vec3,
+    /// Stick position in absolute space (measured in meters) and rotation.
+    pub stick_pose: Pose3,
     /// Stick velocity, measured in meters per hundred of a second
     pub stick_velocity: Vec3,
-    /// Stick rotation.
-    pub stick_rot: Rot3, // Rotation matrix
     /// Left-right body rotation around the Y axis in radians. Left is negative and right is positive, and the normal range is -(7/8)π to (7/8)π.
     pub head_rot: f32, // Radians
     /// Forward-backward body rotation around the X axis in radians. Backwards is negative and forwards is positive, and the normal range is -π/2 to π/2.
@@ -413,20 +419,18 @@ pub struct SkaterObject {
 }
 
 impl SkaterObject {
-    pub fn new(pos: Vec3, rot: Rot3, hand: SkaterHand) -> Self {
+    pub fn new(pose: Pose3, hand: SkaterHand) -> Self {
         let linear_velocity = Vec3::ZERO;
-        let collision_balls = SkaterObject::get_collision_balls(&pos, &rot, &linear_velocity, 1.0);
+        let collision_balls = SkaterObject::get_collision_balls(&pose, &linear_velocity, 1.0);
         SkaterObject {
             body: PhysicsBody {
-                pos,
+                pose,
                 linear_velocity,
-                rot,
                 angular_velocity: Vec3::ZERO,
                 inv_moment_of_inertia: Vec3::new(2.75, 6.16, 2.35),
             },
-            stick_pos: pos,
+            stick_pose: Pose3::from_translation(pose.translation),
             stick_velocity: Vec3::ZERO,
-            stick_rot: Rot3::IDENTITY,
             head_rot: 0.0,
             body_rot: 0.0,
             height: 0.75,
@@ -440,87 +444,85 @@ impl SkaterObject {
 
     /// Returns the position of the bottom of the skater.
     pub fn feet_position(&self) -> Vec3 {
-        self.body.pos - self.body.rot * Vec3::Y * self.height
+        // Same order of operations as in the physics simulation, which uses this
+        self.body.pose.translation - self.body.pose.rotation * (self.height * Vec3::Y)
     }
 
-    /// Moves the skater to a new position and rotation, and stops it.
+    /// Moves the skater to a new pose, and stops it.
     ///
     /// The stick moves along with the skater, so it stays in the same place relative to the
     /// skater, and the collision balls are reset. Head, body and stick placement are kept.
     ///
     /// To have the skater keep moving from the new position, set the velocities afterwards and
     /// call [SkaterObject::reset_collision_balls].
-    pub fn teleport(&mut self, pos: Vec3, rot: Rot3) {
-        let frame_change = rot * self.body.rot.inverse();
-        self.stick_pos = pos + frame_change * (self.stick_pos - self.body.pos);
-        self.stick_rot = frame_change * self.stick_rot;
+    pub fn teleport(&mut self, pose: Pose3) {
+        self.stick_pose = self.stick_pose_moved_to(&pose);
         self.stick_velocity = Vec3::ZERO;
-        self.body.pos = pos;
-        self.body.rot = rot;
+        self.body.pose = pose;
         self.body.linear_velocity = Vec3::ZERO;
         self.body.angular_velocity = Vec3::ZERO;
         self.reset_collision_balls();
     }
 
+    /// The stick pose after moving the skater to `new_pose`, keeping the stick in the same place
+    /// relative to the skater.
+    pub(crate) fn stick_pose_moved_to(&self, new_pose: &Pose3) -> Pose3 {
+        let frame_change = new_pose.rotation * self.body.pose.rotation.inverse();
+        let stick_offset = self.stick_pose.translation - self.body.pose.translation;
+        Pose3::from_parts(
+            new_pose.translation + frame_change * stick_offset,
+            frame_change * self.stick_pose.rotation,
+        )
+    }
+
     pub fn reset_collision_balls(&mut self) {
-        self.collision_balls = Self::get_collision_balls(
-            &self.body.pos,
-            &self.body.rot,
-            &self.body.linear_velocity,
-            1.0,
-        );
+        self.collision_balls =
+            Self::get_collision_balls(&self.body.pose, &self.body.linear_velocity, 1.0);
     }
     fn get_collision_balls(
-        pos: &Vec3,
-        rot: &Rot3,
+        pose: &Pose3,
         linear_velocity: &Vec3,
         mass: f32,
     ) -> Vec<SkaterCollisionBall> {
         vec![
             SkaterCollisionBall::from_skater(
                 Vec3::new(0.0, 0.0, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.225,
                 mass,
             ),
             SkaterCollisionBall::from_skater(
                 Vec3::new(0.25, 0.3125, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.25,
                 mass,
             ),
             SkaterCollisionBall::from_skater(
                 Vec3::new(-0.25, 0.3125, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.25,
                 mass,
             ),
             SkaterCollisionBall::from_skater(
                 Vec3::new(-0.1875, -0.1875, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.1875,
                 mass,
             ),
             SkaterCollisionBall::from_skater(
                 Vec3::new(0.1875, -0.1875, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.1875,
                 mass,
             ),
             SkaterCollisionBall::from_skater(
                 Vec3::new(0.0, 0.5, 0.0),
-                pos,
-                rot,
+                pose,
                 linear_velocity,
                 0.1875,
                 mass,
@@ -529,20 +531,29 @@ impl SkaterObject {
     }
 
     pub(crate) fn get_packet(&self) -> SkaterPacket {
-        let rot = protocol::convert_matrix_to_network(31, &self.body.rot);
-        let stick_rot = protocol::convert_matrix_to_network(25, &self.stick_rot);
+        let rot = protocol::convert_matrix_to_network(31, &self.body.pose.rotation);
+        let stick_rot = protocol::convert_matrix_to_network(25, &self.stick_pose.rotation);
 
         SkaterPacket {
             pos: (
-                get_position(17, 1024.0 * self.body.pos.x),
-                get_position(17, 1024.0 * self.body.pos.y),
-                get_position(17, 1024.0 * self.body.pos.z),
+                get_position(17, 1024.0 * self.body.pose.translation.x),
+                get_position(17, 1024.0 * self.body.pose.translation.y),
+                get_position(17, 1024.0 * self.body.pose.translation.z),
             ),
             rot,
             stick_pos: (
-                get_position(13, 1024.0 * (self.stick_pos.x - self.body.pos.x + 4.0)),
-                get_position(13, 1024.0 * (self.stick_pos.y - self.body.pos.y + 4.0)),
-                get_position(13, 1024.0 * (self.stick_pos.z - self.body.pos.z + 4.0)),
+                get_position(
+                    13,
+                    1024.0 * (self.stick_pose.translation.x - self.body.pose.translation.x + 4.0),
+                ),
+                get_position(
+                    13,
+                    1024.0 * (self.stick_pose.translation.y - self.body.pose.translation.y + 4.0),
+                ),
+                get_position(
+                    13,
+                    1024.0 * (self.stick_pose.translation.z - self.body.pose.translation.z + 4.0),
+                ),
             ),
             stick_rot,
             head_rot: get_position(16, (self.head_rot + 2.0) * 8192.0),
@@ -563,13 +574,12 @@ pub struct SkaterCollisionBall {
 impl SkaterCollisionBall {
     fn from_skater(
         offset: Vec3,
-        skater_pos: &Vec3,
-        skater_rot: &Rot3,
+        skater_pose: &Pose3,
         velocity: &Vec3,
         radius: f32,
         mass: f32,
     ) -> Self {
-        let pos = skater_pos + skater_rot * offset;
+        let pos = skater_pose * offset;
         SkaterCollisionBall {
             offset,
             pos,
@@ -658,12 +668,11 @@ pub struct Puck {
 }
 
 impl Puck {
-    pub fn new(pos: Vec3, rot: Rot3) -> Self {
+    pub fn new(pose: Pose3) -> Self {
         Puck {
             body: PhysicsBody {
-                pos,
+                pose,
                 linear_velocity: Vec3::ZERO,
-                rot,
                 angular_velocity: Vec3::ZERO,
                 inv_moment_of_inertia: Vec3::new(223.5, 128.0, 223.5),
             },
@@ -673,12 +682,12 @@ impl Puck {
     }
 
     pub(crate) fn get_packet(&self) -> PuckPacket {
-        let rot = protocol::convert_matrix_to_network(31, &self.body.rot);
+        let rot = protocol::convert_matrix_to_network(31, &self.body.pose.rotation);
         PuckPacket {
             pos: (
-                get_position(17, 1024.0 * self.body.pos.x),
-                get_position(17, 1024.0 * self.body.pos.y),
-                get_position(17, 1024.0 * self.body.pos.z),
+                get_position(17, 1024.0 * self.body.pose.translation.x),
+                get_position(17, 1024.0 * self.body.pose.translation.y),
+                get_position(17, 1024.0 * self.body.pose.translation.z),
             ),
             rot,
         }
@@ -697,9 +706,8 @@ impl Puck {
                     (j as f32) * self.height,
                     sin * self.radius,
                 );
-                let point2 = self.body.rot * point;
                 let index = i as i32 * 3 + 1 - j;
-                res[index as usize] = self.body.pos + point2;
+                res[index as usize] = self.body.pose * point;
             }
         }
         res
@@ -913,10 +921,9 @@ mod tests {
 
     #[test]
     fn teleport_moves_the_stick_along_and_stops_the_skater() {
-        let mut skater =
-            SkaterObject::new(Vec3::new(5.0, 1.0, 10.0), Rot3::IDENTITY, SkaterHand::Right);
-        skater.stick_pos = Vec3::new(5.0, 0.2, 11.5);
-        skater.stick_rot = Rot3::from_rotation_x(0.3);
+        let mut skater = SkaterObject::new(Pose3::translation(5.0, 1.0, 10.0), SkaterHand::Right);
+        skater.stick_pose.translation = Vec3::new(5.0, 0.2, 11.5);
+        skater.stick_pose.rotation = Rot3::from_rotation_x(0.3);
         skater.stick_velocity = Vec3::X;
         skater.stick_placement = Vec2::new(0.5, -0.2);
         skater.head_rot = 0.4;
@@ -926,16 +933,17 @@ mod tests {
 
         let pos = Vec3::new(20.0, 1.5, 40.0);
         let rot = Rot3::from_rotation_y(FRAC_PI_2);
-        skater.teleport(pos, rot);
+        skater.teleport(Pose3::from_parts(pos, rot));
 
-        assert_eq!(skater.body.pos, pos);
-        assert!(skater.body.rot.abs_diff_eq(rot, 1e-6));
+        assert_eq!(skater.body.pose.translation, pos);
+        assert!(skater.body.pose.rotation.abs_diff_eq(rot, 1e-6));
         // A quarter turn around Y turns the stick's offset of 1.5 m along Z into 1.5 m along X.
-        let stick_offset = skater.stick_pos - pos;
+        let stick_offset = skater.stick_pose.translation - pos;
         assert!(stick_offset.abs_diff_eq(Vec3::new(1.5, -0.8, 0.0), 1e-5));
         assert!(
             skater
-                .stick_rot
+                .stick_pose
+                .rotation
                 .abs_diff_eq(rot * Rot3::from_rotation_x(0.3), 1e-6)
         );
         assert_eq!(skater.body.linear_velocity, Vec3::ZERO);
@@ -944,7 +952,7 @@ mod tests {
         assert_eq!(skater.stick_placement, Vec2::new(0.5, -0.2));
         assert_eq!(skater.head_rot, 0.4);
 
-        let fresh = SkaterObject::new(pos, rot, SkaterHand::Right);
+        let fresh = SkaterObject::new(Pose3::from_parts(pos, rot), SkaterHand::Right);
         assert_eq!(skater.collision_balls.len(), fresh.collision_balls.len());
         for (ball, fresh_ball) in skater.collision_balls.iter().zip(&fresh.collision_balls) {
             assert!(ball.pos.abs_diff_eq(fresh_ball.pos, 1e-5));

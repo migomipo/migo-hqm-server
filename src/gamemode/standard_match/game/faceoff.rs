@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 
 use glam::Vec3;
-use glamx::Rot3;
+use glamx::{Pose3, Rot3};
 
 use super::{ALLOWED_POSITIONS, Faceoff, RinkSide};
 use crate::game::{HALF_TURN_Y, PlayerId, Rink, Team};
 
 pub(super) struct FaceoffPositions {
     pub(super) center: Vec3,
-    pub(super) red: HashMap<&'static str, (Vec3, Rot3)>,
-    pub(super) blue: HashMap<&'static str, (Vec3, Rot3)>,
+    pub(super) red: HashMap<&'static str, Pose3>,
+    pub(super) blue: HashMap<&'static str, Pose3>,
 }
 
 pub(super) fn assign_team_positions(
@@ -175,19 +175,17 @@ pub(super) fn faceoff_spot(
             ("LLW", far_left.0, far_left.1),
             ("RRW", far_right.0, far_right.1),
         ];
+        let origin = Pose3::from_parts(center, rotation);
         let mut positions = HashMap::new();
         for (name, x, z) in offsets {
-            positions.insert(
-                name,
-                (center + rotation * Vec3::new(x, altitude, z), rotation),
-            );
+            positions.insert(name, origin.prepend_translation(Vec3::new(x, altitude, z)));
         }
         let goalie = if team == Team::Red {
             Vec3::new(center_x, altitude, length - 5.0)
         } else {
             Vec3::new(center_x, altitude, 5.0)
         };
-        positions.insert("G", (goalie, rotation));
+        positions.insert("G", Pose3::from_parts(goalie, rotation));
         positions
     };
     FaceoffPositions {
@@ -315,7 +313,7 @@ mod tests {
 
             for (team, positions) in [(Team::Red, &spot.red), (Team::Blue, &spot.blue)] {
                 for name in ALLOWED_POSITIONS {
-                    let (pos, _) = positions[name];
+                    let pos = positions[name].translation;
                     assert!(
                         inside_rink(&rink, pos),
                         "{team} {name} at {faceoff:?} is outside the rink: {pos}"
@@ -362,8 +360,8 @@ mod tests {
                 (&spot.blue, &mirror_spot.red),
             ] {
                 for name in ALLOWED_POSITIONS {
-                    let (pos, rot) = positions[name];
-                    let (mirror_pos, mirror_rot) = mirror_positions[name];
+                    let (pos, rot): (Vec3, Rot3) = positions[name].into();
+                    let (mirror_pos, mirror_rot): (Vec3, Rot3) = mirror_positions[name].into();
                     assert!(
                         mirrored(&rink, pos).abs_diff_eq(mirror_pos, 1e-4),
                         "{name} at {faceoff:?}: {pos} does not mirror {mirror_pos}"
