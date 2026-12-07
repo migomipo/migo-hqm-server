@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Handle;
+use tracing::warn;
 
 #[derive(Eq, PartialEq, Copy, Clone, Debug)]
 pub enum BanCheckResponse {
@@ -105,11 +106,12 @@ impl FileBanCheck {
                     let ban_list = self.ban_list.clone();
                     let path = self.path.clone();
                     self.handle.spawn(async move {
-                        if let Ok(res) = read_ban_file(&path).await {
-                            {
-                                let mut ban_list = ban_list.lock();
-                                *ban_list = res;
-                            }
+                        match read_ban_file(&path).await {
+                            Ok(res) => *ban_list.lock() = res,
+                            Err(e) => warn!(
+                                "Could not read ban file {}, keeping the current bans: {e}",
+                                path.display()
+                            ),
                         }
                     });
                 }
@@ -149,9 +151,7 @@ impl BanCheck for FileBanCheck {
             ban_list.insert(ip_addr);
             ban_list.iter().map(|x| format!("{x}\n")).join("")
         };
-        let path = self.file.clone();
-
-        tokio::spawn(async move { write_ban_file(&path, &s).await });
+        save_ban_file(self.file.clone(), s);
     }
 
     fn clear_all_bans(&mut self) {
@@ -160,12 +160,21 @@ impl BanCheck for FileBanCheck {
             ban_list.clear();
             ban_list.iter().map(|x| format!("{x}\n")).join("")
         };
-        let path = self.file.clone();
-
-        tokio::spawn(async move {
-            let _ = write_ban_file(&path, &s).await;
-        });
+        save_ban_file(self.file.clone(), s);
     }
+}
+
+/// Writes the ban list to the ban file in the background, and logs it if that fails, since the
+/// bans would then be lost when the server restarts.
+fn save_ban_file(path: PathBuf, s: String) {
+    tokio::spawn(async move {
+        if let Err(e) = write_ban_file(&path, &s).await {
+            warn!(
+                "Could not save bans to {}, they will be lost when the server restarts: {e}",
+                path.display()
+            );
+        }
+    });
 }
 
 async fn write_ban_file(path: &Path, s: &str) -> Result<(), tokio::io::Error> {

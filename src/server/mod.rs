@@ -11,7 +11,6 @@ use futures::{SinkExt, StreamExt};
 use jiff::Timestamp;
 
 use glamx::Pose3;
-use std::error::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::task::TaskTracker;
@@ -1704,7 +1703,7 @@ pub async fn run_server<B: GameMode>(
     async fn get_http_response(
         client: &reqwest::Client,
         address: &str,
-    ) -> Result<SocketAddr, Box<dyn Error + Send + Sync>> {
+    ) -> anyhow::Result<SocketAddr> {
         let response = client.get(address).send().await?.text().await?;
 
         let split = response.split_ascii_whitespace().collect::<Vec<&str>>();
@@ -1719,22 +1718,39 @@ pub async fn run_server<B: GameMode>(
         let reqwest_client = reqwest_client.clone();
         let address = public.to_string();
         tokio::spawn(async move {
+            // Whether listing the server with the master server is failing, so that a problem that
+            // lasts is reported once rather than at every attempt.
+            let mut failing = false;
             loop {
-                let master_server = get_http_response(&reqwest_client, &address).await;
-                match master_server {
+                let error = match get_http_response(&reqwest_client, &address).await {
                     Ok(addr) => {
+                        let mut error = None;
                         for _ in 0..60 {
                             let res = socket.send((HQMMasterServerRegistration, addr)).await;
-                            if res.is_err() {
+                            if let Err(e) = res {
+                                error = Some(format!(
+                                    "Could not register with the master server at {addr}: {e}"
+                                ));
                                 break;
+                            }
+                            if failing {
+                                info!("Listing the server with the master server at {addr} again");
+                                failing = false;
                             }
                             tokio::time::sleep(Duration::from_secs(10)).await;
                         }
+                        error
                     }
-                    Err(e) => {
-                        tracing::warn!(e);
-                        tokio::time::sleep(Duration::from_secs(15)).await;
+                    Err(e) => Some(format!(
+                        "Could not look up the master server at {address}: {e:#}"
+                    )),
+                };
+                if let Some(error) = error {
+                    if !failing {
+                        warn!("{error}; the server is not listed until this works again");
+                        failing = true;
                     }
+                    tokio::time::sleep(Duration::from_secs(15)).await;
                 }
             }
         });

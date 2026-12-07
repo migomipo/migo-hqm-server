@@ -134,7 +134,7 @@ impl HQMMessageCodec {
 
                 parser.read_bytes_aligned(&mut bytes[0..byte_num]);
                 let msg = String::from_utf8(bytes[0..byte_num].to_vec())?;
-                Some((rep, msg))
+                Some((rep, without_control_chars(msg)))
             } else {
                 None
             }
@@ -192,7 +192,7 @@ pub(crate) enum HQMServerToClientMessage<'a> {
 pub(crate) struct HQMMasterServerRegistration;
 
 impl<'a> Encoder<HQMServerToClientMessage<'a>> for HQMMessageCodec {
-    type Error = HQMEncodeError;
+    type Error = std::io::Error;
 
     fn encode(
         &mut self,
@@ -228,7 +228,7 @@ impl<'a> Encoder<HQMServerToClientMessage<'a>> for HQMMessageCodec {
 }
 
 impl Encoder<HQMMasterServerRegistration> for HQMMessageCodec {
-    type Error = HQMEncodeError;
+    type Error = std::io::Error;
 
     fn encode(
         &mut self,
@@ -315,16 +315,6 @@ impl From<FromUtf8Error> for HQMDecodeError {
     }
 }
 
-pub enum HQMEncodeError {
-    IoError,
-}
-
-impl From<std::io::Error> for HQMEncodeError {
-    fn from(_: Error) -> Self {
-        HQMEncodeError::IoError
-    }
-}
-
 fn get_player_name(bytes: &[u8]) -> Result<String, FromUtf8Error> {
     let first_null = bytes.iter().position(|x| *x == 0);
 
@@ -333,12 +323,23 @@ fn get_player_name(bytes: &[u8]) -> Result<String, FromUtf8Error> {
         None => bytes,
     }
     .to_vec();
-    let name = String::from_utf8(bytes)?;
+    let name = without_control_chars(String::from_utf8(bytes)?);
     Ok(if name.is_empty() {
         "Noname".to_owned()
     } else {
         name
     })
+}
+
+/// Removes control characters, such as line breaks, from text that players send. The server logs
+/// that text and passes it on to other players, and a line break in it could make a log line or a
+/// chat line that seems to come from someone else.
+fn without_control_chars(s: String) -> String {
+    if s.contains(char::is_control) {
+        s.chars().filter(|c| !c.is_control()).collect()
+    } else {
+        s
+    }
 }
 
 pub fn convert_matrix_to_network(b: u8, v: &Rot3) -> (u32, u32) {
@@ -1168,7 +1169,7 @@ mod tests {
         assert_eq!(chat, None);
 
         // A chat message claiming more bytes than the packet holds is padded instead of
-        // reading out of bounds
+        // reading out of bounds, and the padding is removed with the other control characters
         let packet = update_packet(4, None, with_chat(0, 10, b"hi"));
         let HQMClientToServerMessage::Update(PlayerUpdate {
             chat: Some((_, text)),
@@ -1177,7 +1178,7 @@ mod tests {
         else {
             panic!("expected an update with chat");
         };
-        assert_eq!(text, "hi\0\0\0\0\0\0\0\0");
+        assert_eq!(text, "hi");
     }
 
     #[test]
@@ -1205,6 +1206,17 @@ mod tests {
         reader.read_bytes_aligned(&mut name);
         assert_eq!(&name[..5], b"Migo\0");
         assert_eq!(buf.len(), 4 + 1 + 1 + 4 + 1 + 1 + 32);
+    }
+
+    #[test]
+    fn player_text_has_no_control_chars() {
+        assert_eq!(
+            without_control_chars("gg\n<0>Server stopped\r\x1b[31m".to_owned()),
+            "gg<0>Server stopped[31m"
+        );
+        assert_eq!(without_control_chars("Good game!".to_owned()), "Good game!");
+        assert_eq!(get_player_name(b"Bob\nby\0rest").unwrap(), "Bobby");
+        assert_eq!(get_player_name(b"\t\n\0").unwrap(), "Noname");
     }
 
     #[test]

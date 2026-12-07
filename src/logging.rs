@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::Deserialize;
 use tracing::level_filters::LevelFilter;
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Subscriber, error};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::EnvFilter;
@@ -63,6 +63,7 @@ pub fn init(config: LogConfiguration<'_>) -> anyhow::Result<WorkerGuard> {
         }
         let (writer, guard) = tracing_appender::non_blocking(appender.build("log")?);
         builder.with_ansi(false).with_writer(writer).init();
+        log_panics();
         return Ok(guard);
     }
 
@@ -85,6 +86,23 @@ pub fn init(config: LogConfiguration<'_>) -> anyhow::Result<WorkerGuard> {
         builder.with_ansi(ansi).with_writer(writer).init();
     }
     Ok(guard)
+}
+
+/// Writes panics to the log as well as to standard error, where they are easily missed when the
+/// log goes to files. When the log goes to standard output, the panic message already ends up in
+/// the same place, so this is only for files.
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("<unnamed>");
+        let message = info.payload_as_str().unwrap_or("Box<dyn Any>");
+        match info.location() {
+            Some(location) => error!("Thread '{thread}' panicked at {location}: {message}"),
+            None => error!("Thread '{thread}' panicked: {message}"),
+        }
+        previous(info);
+    }));
 }
 
 /// Formats events like the wrapped format, with the `<N>` priority prefix that the journal reads
