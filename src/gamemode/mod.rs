@@ -625,6 +625,17 @@ pub enum GameEndReason {
     ServerShutdown,
 }
 
+impl std::fmt::Display for GameEndReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            GameEndReason::NewGameRequested => "the game mode started a new game",
+            GameEndReason::AdminReset => "reset by an admin",
+            GameEndReason::Abandoned => "the last player left",
+            GameEndReason::ServerShutdown => "the server is shutting down",
+        })
+    }
+}
+
 /// Whether a game mode knows a chat command, returned from [GameMode::handle_command].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CommandResult {

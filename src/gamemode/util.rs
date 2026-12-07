@@ -1,4 +1,4 @@
-use crate::game::{HALF_TURN_Y, PlayerId, PlayerIndex, Puck, Rink, Team};
+use crate::game::{HALF_TURN_Y, PlayerId, PlayerIndex, Puck, Rink, Team, who};
 use crate::gamemode::GameContext;
 use glam::Vec3;
 use glamx::{Pose3, Rot3};
@@ -78,7 +78,7 @@ impl TeamSelection {
         }
         let mut spectated = Vec::new();
         for (player_id, player_name) in spectating_players {
-            info!("{} ({}) is spectating", player_name, player_id);
+            info!("{} is spectating", who(&player_name, player_id));
             if self.force_spectate(ctx, player_id) {
                 spectated.push(player_id);
             }
@@ -96,7 +96,7 @@ impl TeamSelection {
                     if !ctx.spawn_skater(player_id, team, pose, false) {
                         break;
                     }
-                    info!("{} ({}) has joined team {:?}", player_name, player_id, team);
+                    info!("{} has joined team {team}", who(&player_name, player_id));
                     *player_count += 1;
                 }
             };
@@ -148,8 +148,9 @@ impl TeamSelection {
         let (target_id, target_name) = (target.id, target.name());
         if self.force_spectate(ctx, target_id) {
             info!(
-                "{} ({}) forced {} ({}) off ice",
-                admin_name, admin_id, target_name, target_id
+                "{} forced {} off ice",
+                who(&admin_name, admin_id),
+                who(&target_name, target_id)
             );
             ctx.messages
                 .add_server_chat_message(format!("{target_name} forced off ice by {admin_name}"));

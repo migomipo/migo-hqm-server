@@ -2,7 +2,7 @@
 
 use tracing::info;
 
-use crate::game::PlayerId;
+use crate::game::{PlayerId, who};
 use crate::gamemode::GameContext;
 use crate::gamemode::util::spawn_warmup_pucks;
 
@@ -63,7 +63,7 @@ impl StandardMatchGameMode {
         };
         match command(self, ctx) {
             Ok(()) => {
-                info!("{} by {} ({})", done, admin_name, player);
+                info!("{done} by {}", who(&admin_name, player));
                 ctx.messages
                     .add_server_chat_message(format!("{done} by {admin_name}"));
             }
@@ -142,7 +142,7 @@ impl StandardMatchGameMode {
             ("teamsize", _) => format!("Team size set to {value}"),
             _ => format!("{setting} changed to {value}"),
         };
-        info!("{} by {} ({})", message, admin_name, player);
+        info!("{message} by {}", who(&admin_name, player));
         ctx.messages
             .add_server_chat_message(format!("{message} by {admin_name}"));
     }

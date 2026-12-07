@@ -23,7 +23,7 @@ use self::ban::{BanCheck, BanCheckResponse};
 use self::recording::RecordingSaveMethod;
 use crate::game::{
     PhysicsConfiguration, PlayerId, PlayerIndex, Puck, PuckId, Rink, ScoreboardValues, SkaterHand,
-    SkaterObject, Team,
+    SkaterObject, Team, who,
 };
 use crate::protocol::{
     HQMClientToServerMessage, HQMMasterServerRegistration, HQMMessageCodec, HQMMessageWriter,
@@ -359,10 +359,11 @@ impl SkaterLinks<'_> {
         };
         let hand = player.hand;
         let has_assignment = player.skater_assignment().is_some();
+        let name = player.player_name.clone();
 
         if has_assignment {
             let Some(skater) = self.skater_for_player_mut(player_id) else {
-                warn!(?player_id, "player skater assignment is invalid");
+                warn!("Skater assignment of {} is invalid", who(&name, player_id));
                 return false;
             };
             let mut new_skater = SkaterObject::new(pose, hand);
@@ -402,11 +403,12 @@ impl SkaterLinks<'_> {
                 data: None,
             };
             let has_skater = player.has_skater();
+            let name = player.player_name.clone();
 
             if has_skater && !self.clear_skater_assignment(player_id) {
                 warn!(
-                    ?player_id,
-                    "player skater assignment is invalid during player removal"
+                    "Skater assignment of {} is invalid while removing them",
+                    who(&name, player_id)
                 );
             }
 
@@ -687,8 +689,8 @@ impl HQMServer {
         if let Some(player_id) = self.add_player(&name, addr) {
             behaviour.after_player_join(&mut self.context(), player_id);
             info!(
-                "{} ({}) joined server from address {:?}",
-                name, player_id, addr
+                "{} joined server from address {addr}",
+                who(&name, player_id)
             );
             let msg = format!("{name} joined");
             self.state.player_message_state.add_server_chat_message(msg);
@@ -1049,7 +1051,11 @@ impl HQMServer {
             } else if !self.is_muted {
                 match player.is_muted {
                     MuteStatus::NotMuted => {
-                        info!("{} ({}): {}", &player.player_name, player_id, &msg);
+                        info!(
+                            target: "chat",
+                            "{}: {msg}",
+                            who(&player.player_name, player_id)
+                        );
                         self.state
                             .player_message_state
                             .add_user_chat_message(msg, player_id.index);
@@ -1077,7 +1083,7 @@ impl HQMServer {
             && let Some(player_name) =
                 self.disconnect_player(player_id, ExitReason::Disconnected, behaviour)
         {
-            info!("{} ({}) exited server", player_name, player_id);
+            info!("{} exited server", who(&player_name, player_id));
             let msg = format!("{player_name} exited");
             self.state.player_message_state.add_server_chat_message(msg);
         }
@@ -1179,7 +1185,7 @@ impl HQMServer {
             else {
                 continue;
             };
-            info!("{} ({}) timed out", player_name, player_id);
+            info!("{} timed out", who(&player_name, player_id));
             let chat_msg = format!("{player_name} timed out");
             self.state
                 .player_message_state
@@ -1312,7 +1318,7 @@ impl HQMServer {
     /// server state.
     fn end_game<B: GameMode>(&mut self, behaviour: &mut B, reason: GameEndReason) {
         if self.has_current_game_been_active {
-            info!("Game {} ended: {:?}", self.game_id, reason);
+            info!("Game {} ended: {reason}", self.game_id);
             behaviour.game_ended(&mut self.context(), reason);
         }
         self.new_game();
@@ -1695,10 +1701,7 @@ pub async fn run_server<B: GameMode>(
     let socket = Arc::new(tokio::net::UdpSocket::bind(address).await.map_err(|e| {
         std::io::Error::new(e.kind(), format!("could not listen at {address}: {e}"))
     })?);
-    info!(
-        "Server listening at address {:?}",
-        socket.local_addr().unwrap()
-    );
+    info!("Server listening at address {}", socket.local_addr()?);
 
     async fn get_http_response(
         client: &reqwest::Client,

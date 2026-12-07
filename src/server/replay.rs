@@ -91,7 +91,9 @@ impl HQMTickHistory {
         force_view: Option<PlayerId>,
     ) -> u32 {
         if start_step > end_step {
-            warn!("start_step must be less than or equal to end_step");
+            warn!(
+                "Replay from step {start_step} to {end_step} was requested, which ends before it starts"
+            );
             return 0;
         }
 
@@ -106,8 +108,7 @@ impl HQMTickHistory {
         let requested = u64::from(end_step - start_step) + 1;
         if u64::from(queued) < requested {
             warn!(
-                start_step,
-                end_step, queued, "only part of the replay is in the history"
+                "Only {queued} of the {requested} steps of the replay from step {start_step} to {end_step} are in the history"
             );
         }
         queued

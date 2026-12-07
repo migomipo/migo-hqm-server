@@ -1,4 +1,4 @@
-use crate::game::{PlayerId, PlayerIndex, PlayerInput, SkaterHand, Team};
+use crate::game::{PlayerId, PlayerIndex, PlayerInput, SkaterHand, Team, who};
 use crate::gamemode::BotLifetime;
 use crate::history::History;
 use crate::server::{HQMClientVersion, ObjectSlot, PacketNumber};
@@ -680,8 +680,9 @@ impl ServerMessages {
             };
             if let Some(team) = team {
                 info!(
-                    "{} ({}) to team {}: {}",
-                    &player.player_name, sender_id, team, message
+                    target: "chat",
+                    "{} to team {team}: {message}",
+                    who(&player.player_name, sender_id)
                 );
                 // The skater is the one players are shown, which differs from the player's own
                 // during a replay.

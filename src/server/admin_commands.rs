@@ -1,6 +1,6 @@
 use crate::server::{HQMServer, ServerExit};
 
-use crate::game::{PlayerId, PlayerIndex};
+use crate::game::{PlayerId, PlayerIndex, who};
 use crate::gamemode::{ExitReason, GameEndReason, GameMode};
 use crate::players::{MuteStatus, PlayerListExt, ServerPlayerData};
 use crate::{ReplayRecording, RestartMethod};
@@ -27,8 +27,9 @@ impl HQMServer {
             {
                 mute_player.is_muted = MuteStatus::Muted;
                 info!(
-                    "{} ({}) muted {} ({})",
-                    admin_player_name, admin_player_id, mute_player.player_name, mute_player_id
+                    "{} muted {}",
+                    who(&admin_player_name, admin_player_id),
+                    who(&mute_player.player_name, mute_player_id)
                 );
                 let msg = format!("{} muted by {}", mute_player.player_name, admin_player_name);
                 self.state.player_message_state.add_server_chat_message(msg);
@@ -57,8 +58,9 @@ impl HQMServer {
                 let old_status = mute_player.is_muted;
                 mute_player.is_muted = MuteStatus::NotMuted;
                 info!(
-                    "{} ({}) unmuted {} ({})",
-                    admin_player_name, admin_player_id, mute_player.player_name, mute_player_id
+                    "{} unmuted {}",
+                    who(&admin_player_name, admin_player_id),
+                    who(&mute_player.player_name, mute_player_id)
                 );
                 let msg = format!(
                     "{} unmuted by {}",
@@ -97,8 +99,9 @@ impl HQMServer {
                 let old_status = mute_player.is_muted;
                 mute_player.is_muted = MuteStatus::ShadowMuted;
                 info!(
-                    "{} ({}) shadowmuted {} ({})",
-                    admin_player_name, admin_player_id, mute_player.player_name, mute_player_id
+                    "{} shadowmuted {}",
+                    who(&admin_player_name, admin_player_id),
+                    who(&mute_player.player_name, mute_player_id)
                 );
                 let msg = format!(
                     "{} shadowmuted by {}",
@@ -130,7 +133,7 @@ impl HQMServer {
             self.is_muted = true;
 
             let msg = format!("Chat muted by {}", player.player_name);
-            info!("{} ({}) muted chat", player.player_name, admin_player_id);
+            info!("{} muted chat", who(&player.player_name, admin_player_id));
             self.state.player_message_state.add_server_chat_message(msg);
         }
     }
@@ -144,7 +147,7 @@ impl HQMServer {
             self.is_muted = false;
 
             let msg = format!("Chat unmuted by {}", player.player_name);
-            info!("{} ({}) unmuted chat", player.player_name, admin_player_id);
+            info!("{} unmuted chat", who(&player.player_name, admin_player_id));
 
             self.state.player_message_state.add_server_chat_message(msg);
         }
@@ -165,12 +168,12 @@ impl HQMServer {
                 "Administrator login is disabled on this server"
             } else if configured_password == Some(password) {
                 player.is_admin = true;
-                info!("{} ({}) is now admin", player.player_name, player_id);
+                info!("{} is now admin", who(&player.player_name, player_id));
                 "Successfully logged in as administrator"
             } else {
                 info!(
-                    "{} ({}) tried to become admin, entered wrong password",
-                    player.player_name, player_id
+                    "{} tried to become admin, entered wrong password",
+                    who(&player.player_name, player_id)
                 );
                 "Wrong administrator password"
             };
@@ -193,8 +196,11 @@ impl HQMServer {
         }
         match self.config.restart {
             RestartMethod::Exit => {
+                info!(
+                    "{} started server restart",
+                    who(&player.player_name, admin_player_id)
+                );
                 let msg = format!("{} started server restart", player.player_name);
-                info!("{msg}");
                 self.state.player_message_state.add_server_chat_message(msg);
                 self.exit_requested = Some(ServerExit::Restart);
             }
@@ -288,15 +294,17 @@ impl HQMServer {
                             self.ban.ban_ip(player_addr.ip());
 
                             info!(
-                                "{} ({}) banned {} ({})",
-                                admin_player_name, admin_player_id, player_name, player_id
+                                "{} banned {}",
+                                who(&admin_player_name, admin_player_id),
+                                who(&player_name, player_id)
                             );
                             let msg = format!("{player_name} banned by {admin_player_name}");
                             self.state.player_message_state.add_server_chat_message(msg);
                         } else {
                             info!(
-                                "{} ({}) kicked {} ({})",
-                                admin_player_name, admin_player_id, player_name, player_id
+                                "{} kicked {}",
+                                who(&admin_player_name, admin_player_id),
+                                who(&player_name, player_id)
                             );
                             let msg = format!("{player_name} kicked by {admin_player_name}");
                             self.state.player_message_state.add_server_chat_message(msg);
@@ -387,15 +395,17 @@ impl HQMServer {
                         self.ban.ban_ip(kick_ip);
 
                         info!(
-                            "{} ({}) banned {} ({})",
-                            admin_player_name, admin_player_id, kick_player_name, kick_player_id
+                            "{} banned {}",
+                            who(&admin_player_name, admin_player_id),
+                            who(&kick_player_name, kick_player_id)
                         );
                         let msg = format!("{kick_player_name} banned by {admin_player_name}");
                         self.state.player_message_state.add_server_chat_message(msg);
                     } else {
                         info!(
-                            "{} ({}) kicked {} ({})",
-                            admin_player_name, admin_player_id, kick_player_name, kick_player_id
+                            "{} kicked {}",
+                            who(&admin_player_name, admin_player_id),
+                            who(&kick_player_name, kick_player_id)
                         );
                         let msg = format!("{kick_player_name} kicked by {admin_player_name}");
                         self.state.player_message_state.add_server_chat_message(msg);
@@ -420,7 +430,7 @@ impl HQMServer {
             .check_admin_or_deny(admin_player_id)
         {
             self.ban.clear_all_bans();
-            info!("{} ({}) cleared bans", player.player_name, admin_player_id);
+            info!("{} cleared bans", who(&player.player_name, admin_player_id));
 
             let msg = format!("Bans cleared by {}", player.player_name);
             self.state.player_message_state.add_server_chat_message(msg);
@@ -435,7 +445,7 @@ impl HQMServer {
             .check_admin_or_deny(admin_player_id)
         {
             let name = player.player_name.clone();
-            info!("{} ({}) reset game", name, admin_player_id);
+            info!("{} reset game", who(&name, admin_player_id));
             self.context().new_game();
             self.new_game_requested = Some(GameEndReason::AdminReset);
             let msg = format!("Game reset by {name}");
@@ -454,8 +464,8 @@ impl HQMServer {
                     self.config.recording_enabled = ReplayRecording::On;
 
                     info!(
-                        "{} ({}) enabled replays",
-                        player.player_name, admin_player_id
+                        "{} enabled replays",
+                        who(&player.player_name, admin_player_id)
                     );
                     let msg = format!("Replays enabled by {}", player.player_name);
 
@@ -465,8 +475,8 @@ impl HQMServer {
                     self.config.recording_enabled = ReplayRecording::Off;
 
                     info!(
-                        "{} ({}) disabled replay recording",
-                        player.player_name, admin_player_id
+                        "{} disabled replay recording",
+                        who(&player.player_name, admin_player_id)
                     );
                     let msg = format!("Replays disabled by {}", player.player_name);
 
@@ -476,8 +486,8 @@ impl HQMServer {
                     self.config.recording_enabled = ReplayRecording::Standby;
 
                     info!(
-                        "{} ({}) enabled standby replay recording",
-                        player.player_name, admin_player_id
+                        "{} enabled standby replay recording",
+                        who(&player.player_name, admin_player_id)
                     );
                     let msg = format!("Standby replay recording enabled by {}", player.player_name);
 

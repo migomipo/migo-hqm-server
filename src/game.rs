@@ -789,6 +789,19 @@ impl std::fmt::Display for PlayerId {
     }
 }
 
+/// A player as log messages name them: the name and then the ID, such as `Bob (3.7)`.
+pub(crate) fn who(name: &str, id: PlayerId) -> impl Display + '_ {
+    struct Who<'a>(&'a str, PlayerId);
+
+    impl Display for Who<'_> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "{} ({})", self.0, self.1)
+        }
+    }
+
+    Who(name, id)
+}
+
 /**
 Unique puck ID.
 
@@ -858,6 +871,15 @@ pub enum PhysicsEvent {
 mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn who_names_a_player_with_their_id() {
+        let id = PlayerId {
+            index: PlayerIndex(3),
+            counter: 7,
+        };
+        assert_eq!(who("Bob", id).to_string(), "Bob (3.7)");
+    }
 
     #[test]
     fn half_turn_turns_the_axes_exactly() {
