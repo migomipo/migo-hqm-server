@@ -39,6 +39,7 @@ pub(crate) use players::{
 type HQMFramedSocket = UdpFramed<HQMMessageCodec, Arc<UdpSocket>>;
 
 mod admin_commands;
+use admin_commands::{BanLength, Removal};
 pub mod ban;
 pub(crate) mod players;
 pub mod recording;
@@ -715,16 +716,28 @@ impl HQMServer {
             ChatCommand::Builtin(BuiltinCommand::MuteChat) => self.mute_chat(player_id),
             ChatCommand::Builtin(BuiltinCommand::UnmuteChat) => self.unmute_chat(player_id),
             ChatCommand::Builtin(BuiltinCommand::Kick(Some(player_index))) => {
-                self.kick_player(player_id, player_index, false, behaviour);
+                self.kick_player(player_id, player_index, Removal::Kick, behaviour);
             }
             ChatCommand::Builtin(BuiltinCommand::KickAll(name)) => {
-                self.kick_all_matching(player_id, name, false, behaviour);
+                self.kick_all_matching(player_id, name, Removal::Kick, behaviour);
             }
-            ChatCommand::Builtin(BuiltinCommand::Ban(Some(player_index))) => {
-                self.kick_player(player_id, player_index, true, behaviour);
+            ChatCommand::Builtin(BuiltinCommand::Ban(Some((player_index, length)))) => {
+                self.kick_player(player_id, player_index, Removal::Ban(length), behaviour);
+            }
+            ChatCommand::Builtin(BuiltinCommand::Ban(None)) => {
+                self.command_usage(
+                    player_id,
+                    "Usage: /ban <id> [duration], with a duration like 30m, 12h, 7d or 2w",
+                );
             }
             ChatCommand::Builtin(BuiltinCommand::BanAll(name)) => {
-                self.kick_all_matching(player_id, name, true, behaviour);
+                self.kick_all_matching(player_id, name, Removal::Ban(None), behaviour);
+            }
+            ChatCommand::Builtin(BuiltinCommand::Unban(Some(ip_addr))) => {
+                self.unban(player_id, ip_addr);
+            }
+            ChatCommand::Builtin(BuiltinCommand::Unban(None)) => {
+                self.command_usage(player_id, "Usage: /unban <address>");
             }
             ChatCommand::Builtin(BuiltinCommand::ClearBans) => self.clear_bans(player_id),
             ChatCommand::Builtin(BuiltinCommand::Reset) => self.reset_game(player_id),
@@ -1469,8 +1482,9 @@ enum BuiltinCommand<'a> {
     UnmuteChat,
     Kick(Option<PlayerIndex>),
     KickAll(&'a str),
-    Ban(Option<PlayerIndex>),
+    Ban(Option<(PlayerIndex, Option<BanLength>)>),
     BanAll(&'a str),
+    Unban(Option<IpAddr>),
     ClearBans,
     Reset,
     SetRecording(&'a str),
@@ -1496,6 +1510,17 @@ enum ChatCommand<'a> {
     GameMode { command: &'a str, arg: &'a str },
 }
 
+/// Parses the arguments of /ban: a player index, optionally followed by how long the ban lasts.
+fn parse_ban_args(arg: &str) -> Option<(PlayerIndex, Option<BanLength>)> {
+    let mut words = arg.split_whitespace();
+    let player_index = words.next()?.parse().ok()?;
+    let length = match words.next() {
+        Some(length) => Some(length.parse().ok()?),
+        None => None,
+    };
+    words.next().is_none().then_some((player_index, length))
+}
+
 fn parse_chat_command<'a>(command: &'a str, arg: &'a str) -> ChatCommand<'a> {
     let builtin = match command {
         "mute" => BuiltinCommand::Mute(arg.parse().ok()),
@@ -1504,8 +1529,9 @@ fn parse_chat_command<'a>(command: &'a str, arg: &'a str) -> ChatCommand<'a> {
         "unmutechat" => BuiltinCommand::UnmuteChat,
         "kick" => BuiltinCommand::Kick(arg.parse().ok()),
         "kickall" => BuiltinCommand::KickAll(arg),
-        "ban" => BuiltinCommand::Ban(arg.parse().ok()),
+        "ban" => BuiltinCommand::Ban(parse_ban_args(arg)),
         "banall" => BuiltinCommand::BanAll(arg),
+        "unban" => BuiltinCommand::Unban(arg.trim().parse().ok()),
         "clearbans" => BuiltinCommand::ClearBans,
         "reset" | "resetgame" => BuiltinCommand::Reset,
         "replay" | "record" => BuiltinCommand::SetRecording(arg),
@@ -1919,8 +1945,12 @@ mod tests {
             }
         }
 
-        fn ban_ip(&mut self, ip_addr: IpAddr) {
+        fn ban_ip(&mut self, ip_addr: IpAddr, _ban: &ban::Ban) {
             self.bans.borrow_mut().insert(ip_addr);
+        }
+
+        fn unban_ip(&mut self, ip_addr: IpAddr) {
+            self.bans.borrow_mut().remove(&ip_addr);
         }
 
         fn clear_all_bans(&mut self) {

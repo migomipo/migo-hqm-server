@@ -1,10 +1,70 @@
+use crate::server::ban::{Ban, BanCheckResponse};
 use crate::server::{HQMServer, ServerExit};
 
 use crate::game::{PlayerId, PlayerIndex, who};
 use crate::gamemode::{ExitReason, GameEndReason, GameMode};
 use crate::players::{MuteStatus, PlayerListExt, ServerPlayerData};
 use crate::{ReplayRecording, RestartMethod};
+use jiff::{SignedDuration, Timestamp};
+use std::fmt::{self, Display};
+use std::net::IpAddr;
+use std::str::FromStr;
 use tracing::info;
+
+/// What /kick, /ban and their versions that match names do to the players they pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Kick,
+    /// A ban for a time, or until it is removed.
+    Ban(Option<BanLength>),
+}
+
+/// How long a ban made with /ban lasts: a number of minutes, hours, days or weeks, written like
+/// 30m, 12h, 7d or 2w. It is at most 100 years.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BanLength {
+    amount: u32,
+    unit: char,
+}
+
+impl BanLength {
+    const MAX_SECONDS: i64 = 100 * 365 * 24 * 60 * 60;
+
+    fn unit_seconds(unit: char) -> Option<i64> {
+        match unit {
+            'm' => Some(60),
+            'h' => Some(60 * 60),
+            'd' => Some(24 * 60 * 60),
+            'w' => Some(7 * 24 * 60 * 60),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn duration(self) -> SignedDuration {
+        let unit_seconds = Self::unit_seconds(self.unit).unwrap_or_default();
+        SignedDuration::from_secs(i64::from(self.amount) * unit_seconds)
+    }
+}
+
+impl FromStr for BanLength {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, ()> {
+        let unit = s.chars().last().ok_or(())?;
+        let unit_seconds = Self::unit_seconds(unit).ok_or(())?;
+        let amount: u32 = s[..s.len() - unit.len_utf8()].parse().map_err(|_| ())?;
+        if amount == 0 || i64::from(amount) * unit_seconds > Self::MAX_SECONDS {
+            return Err(());
+        }
+        Ok(Self { amount, unit })
+    }
+}
+
+impl Display for BanLength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.amount, self.unit)
+    }
+}
 
 impl HQMServer {
     pub(crate) fn mute_player(
@@ -219,7 +279,7 @@ impl HQMServer {
         &mut self,
         admin_player_id: PlayerId,
         kick_player_name: &str,
-        ban_player: bool,
+        removal: Removal,
         behaviour: &mut B,
     ) {
         if let Some(player) = self
@@ -283,46 +343,14 @@ impl HQMServer {
             if !kick_player_list.is_empty() {
                 for (player_id, player_name, player_addr) in kick_player_list {
                     if player_id != admin_player_id {
-                        behaviour.before_player_exit(
-                            &mut self.context(),
-                            player_id,
-                            ExitReason::AdminKicked,
+                        self.remove_picked_player(
+                            (admin_player_id, &admin_player_name),
+                            (player_id, &player_name, player_addr.ip()),
+                            removal,
+                            behaviour,
                         );
-                        self.state.remove_player(player_id, true);
-
-                        if ban_player {
-                            self.ban.ban_ip(player_addr.ip());
-
-                            info!(
-                                "{} banned {}",
-                                who(&admin_player_name, admin_player_id),
-                                who(&player_name, player_id)
-                            );
-                            let msg = format!("{player_name} banned by {admin_player_name}");
-                            self.state.player_message_state.add_server_chat_message(msg);
-                        } else {
-                            info!(
-                                "{} kicked {}",
-                                who(&admin_player_name, admin_player_id),
-                                who(&player_name, player_id)
-                            );
-                            let msg = format!("{player_name} kicked by {admin_player_name}");
-                            self.state.player_message_state.add_server_chat_message(msg);
-                        }
-                    } else if ban_player {
-                        self.state
-                            .player_message_state
-                            .add_directed_server_chat_message(
-                                "You cannot ban yourself",
-                                admin_player_id,
-                            );
                     } else {
-                        self.state
-                            .player_message_state
-                            .add_directed_server_chat_message(
-                                "You cannot kick yourself",
-                                admin_player_id,
-                            );
+                        self.cannot_remove_yourself(admin_player_id, removal);
                     }
                 }
             } else {
@@ -364,7 +392,7 @@ impl HQMServer {
         &mut self,
         admin_player_id: PlayerId,
         kick_player_index: PlayerIndex,
-        ban_player: bool,
+        removal: Removal,
         behaviour: &mut B,
     ) {
         if let Some(player) = self
@@ -384,42 +412,102 @@ impl HQMServer {
                 {
                     let kick_player_name = kick_player.player_name.clone();
                     let kick_ip = data.addr.ip();
-                    behaviour.before_player_exit(
-                        &mut self.context(),
-                        kick_player_id,
-                        ExitReason::AdminKicked,
+                    self.remove_picked_player(
+                        (admin_player_id, &admin_player_name),
+                        (kick_player_id, &kick_player_name, kick_ip),
+                        removal,
+                        behaviour,
                     );
-                    self.state.remove_player(kick_player_id, true);
-
-                    if ban_player {
-                        self.ban.ban_ip(kick_ip);
-
-                        info!(
-                            "{} banned {}",
-                            who(&admin_player_name, admin_player_id),
-                            who(&kick_player_name, kick_player_id)
-                        );
-                        let msg = format!("{kick_player_name} banned by {admin_player_name}");
-                        self.state.player_message_state.add_server_chat_message(msg);
-                    } else {
-                        info!(
-                            "{} kicked {}",
-                            who(&admin_player_name, admin_player_id),
-                            who(&kick_player_name, kick_player_id)
-                        );
-                        let msg = format!("{kick_player_name} kicked by {admin_player_name}");
-                        self.state.player_message_state.add_server_chat_message(msg);
-                    }
                 }
-            } else if ban_player {
-                self.state
-                    .player_message_state
-                    .add_directed_server_chat_message("You cannot ban yourself", admin_player_id);
             } else {
-                self.state
-                    .player_message_state
-                    .add_directed_server_chat_message("You cannot kick yourself", admin_player_id);
+                self.cannot_remove_yourself(admin_player_id, removal);
             }
+        }
+    }
+
+    /// Kicks or bans a player whom an admin picked, and tells everyone.
+    fn remove_picked_player<B: GameMode>(
+        &mut self,
+        (admin_player_id, admin_player_name): (PlayerId, &str),
+        (player_id, player_name, ip_addr): (PlayerId, &str, IpAddr),
+        removal: Removal,
+        behaviour: &mut B,
+    ) {
+        behaviour.before_player_exit(&mut self.context(), player_id, ExitReason::AdminKicked);
+        self.state.remove_player(player_id, true);
+
+        let admin = who(admin_player_name, admin_player_id);
+        let player = who(player_name, player_id);
+        let msg = match removal {
+            Removal::Kick => {
+                info!("{admin} kicked {player}");
+                format!("{player_name} kicked by {admin_player_name}")
+            }
+            Removal::Ban(length) => {
+                let time = Timestamp::now();
+                // A ban length is at most 100 years, so this does not overflow.
+                let until = length.and_then(|length| time.checked_add(length.duration()).ok());
+                self.ban.ban_ip(
+                    ip_addr,
+                    &Ban {
+                        player_name: player_name.to_owned(),
+                        banned_by: admin_player_name.to_owned(),
+                        time,
+                        until,
+                    },
+                );
+                let for_length = length
+                    .map(|length| format!(" for {length}"))
+                    .unwrap_or_default();
+                info!("{admin} banned {player} from {ip_addr}{for_length}");
+                format!("{player_name} banned by {admin_player_name}{for_length}")
+            }
+        };
+        self.state.player_message_state.add_server_chat_message(msg);
+    }
+
+    fn cannot_remove_yourself(&mut self, admin_player_id: PlayerId, removal: Removal) {
+        let msg = match removal {
+            Removal::Kick => "You cannot kick yourself",
+            Removal::Ban(_) => "You cannot ban yourself",
+        };
+        self.state
+            .player_message_state
+            .add_directed_server_chat_message(msg, admin_player_id);
+    }
+
+    /// Removes the bans of an address. Addresses are only shown to the admin, not to everyone.
+    pub(crate) fn unban(&mut self, admin_player_id: PlayerId, ip_addr: IpAddr) {
+        if let Some(player) = self
+            .state
+            .player_message_state
+            .check_admin_or_deny(admin_player_id)
+        {
+            let admin = who(&player.player_name, admin_player_id).to_string();
+            let msg = if self.ban.check_ip_banned(ip_addr) == BanCheckResponse::Allowed {
+                format!("{ip_addr} is not banned")
+            } else {
+                self.ban.unban_ip(ip_addr);
+                info!("{admin} unbanned {ip_addr}");
+                format!("{ip_addr} unbanned")
+            };
+            self.state
+                .player_message_state
+                .add_directed_server_chat_message(msg, admin_player_id);
+        }
+    }
+
+    /// Tells an admin how to use a command they got wrong.
+    pub(crate) fn command_usage(&mut self, admin_player_id: PlayerId, usage: &'static str) {
+        if self
+            .state
+            .player_message_state
+            .check_admin_or_deny(admin_player_id)
+            .is_some()
+        {
+            self.state
+                .player_message_state
+                .add_directed_server_chat_message(usage, admin_player_id);
         }
     }
 
@@ -570,6 +658,107 @@ mod tests {
         assert!(t.try_join("again").is_none());
         t.chat(admin, "/clearbans");
         assert!(t.try_join("again").is_some());
+    }
+
+    #[test]
+    fn ban_lengths_are_parsed() {
+        let length = |s: &str| s.parse::<BanLength>().map(|length| length.duration());
+        assert_eq!(length("30m"), Ok(SignedDuration::from_mins(30)));
+        assert_eq!(length("12h"), Ok(SignedDuration::from_hours(12)));
+        assert_eq!(length("7d"), Ok(SignedDuration::from_hours(7 * 24)));
+        assert_eq!(length("2w"), Ok(SignedDuration::from_hours(14 * 24)));
+        assert_eq!(
+            length("5200w"),
+            Ok(SignedDuration::from_hours(5200 * 7 * 24))
+        );
+        for bad in [
+            "",
+            "m",
+            "0h",
+            "12",
+            "12s",
+            "1.5h",
+            "-1d",
+            "1d2h",
+            "5300w",
+            "4294967295w",
+        ] {
+            assert_eq!(length(bad), Err(()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ban_can_be_for_a_time() {
+        let mut t = match_server();
+        let admin = t.join_admin("admin");
+        let banned = t.join("banned");
+        t.take_chats(admin);
+        t.chat(admin, "/ban 1 30m");
+        assert!(t.ctx().players.get(banned).is_none());
+        assert!(t.try_join("again").is_none());
+        assert_eq!(t.take_chats(admin), ["banned banned by admin for 30m"]);
+    }
+
+    #[test]
+    fn ban_with_wrong_arguments_shows_its_usage() {
+        let mut t = match_server();
+        let admin = t.join_admin("admin");
+        let player = t.join("player");
+        t.take_chats(admin);
+        for command in ["/ban", "/ban 1 forever", "/ban 1 30m extra"] {
+            t.chat(admin, command);
+            assert_eq!(
+                t.take_chats(admin),
+                ["Usage: /ban <id> [duration], with a duration like 30m, 12h, 7d or 2w"],
+                "{command}"
+            );
+        }
+        assert!(t.ctx().players.get(player).is_some());
+    }
+
+    #[test]
+    fn unban_removes_a_ban_and_tells_only_the_admin() {
+        let mut t = match_server();
+        let admin = t.join_admin("admin");
+        t.join("banned");
+        let watcher = t.join_admin("watcher");
+        t.chat(admin, "/ban 1");
+        t.take_chats(admin);
+        t.take_chats(watcher);
+
+        t.chat(admin, "/unban 127.0.0.1");
+        assert_eq!(t.take_chats(admin), ["127.0.0.1 unbanned"]);
+        assert!(t.take_chats(watcher).is_empty());
+        assert!(t.try_join("again").is_some());
+        t.take_chats(admin);
+
+        t.chat(admin, "/unban 127.0.0.1");
+        assert_eq!(t.take_chats(admin), ["127.0.0.1 is not banned"]);
+        t.chat(admin, "/unban someone");
+        assert_eq!(t.take_chats(admin), ["Usage: /unban <address>"]);
+    }
+
+    #[test]
+    fn unban_needs_an_admin() {
+        let mut t = match_server();
+        let player = t.join("player");
+        let ip_addr: IpAddr = "10.0.0.1".parse().unwrap();
+        t.server.ban.ban_ip(
+            ip_addr,
+            &Ban {
+                player_name: "banned".to_owned(),
+                banned_by: "admin".to_owned(),
+                time: Timestamp::now(),
+                until: None,
+            },
+        );
+        t.take_chats(player);
+        t.chat(player, "/unban 10.0.0.1");
+        assert_ne!(t.take_chats(player), ["10.0.0.1 unbanned"]);
+        assert_eq!(
+            t.server.ban.check_ip_banned(ip_addr),
+            BanCheckResponse::Banned
+        );
     }
 
     #[test]
