@@ -1,4 +1,3 @@
-use cached::{Cached, TtlCache};
 use jiff::Timestamp;
 use notify_debouncer_full::notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
@@ -8,7 +7,6 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::{Display, Write as _};
-use std::future::Future;
 use std::io::SeekFrom;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,6 +20,9 @@ use tracing::warn;
 pub enum BanCheckResponse {
     Allowed,
     Banned,
+    /// The answer is not known yet, such as while a [BanCheck] that asks another service waits
+    /// for its reply. The server treats it like [BanCheckResponse::Banned] and ignores the join
+    /// request, so a later request from the player is checked again.
     Pending,
 }
 
@@ -586,86 +587,6 @@ async fn read_ban_file(path: &Path) -> Result<BanEnds, tokio::io::Error> {
         }
     }
     Ok(bans)
-}
-
-pub trait ExternalBanCheckRequests {
-    fn req_ip_banned(&mut self, ip_addr: IpAddr) -> impl Future<Output = bool> + Send + 'static;
-    fn req_ban_ip(
-        &mut self,
-        ip_addr: IpAddr,
-        ban: &Ban,
-    ) -> impl Future<Output = ()> + Send + 'static;
-    fn req_unban_ip(&mut self, ip_addr: IpAddr) -> impl Future<Output = ()> + Send + 'static;
-
-    fn req_clear_all_bans(&mut self) -> impl Future<Output = ()> + Send + 'static;
-}
-pub struct ExternalBanCheck<E> {
-    cache: Arc<Mutex<TtlCache<IpAddr, BanCheckResponse>>>,
-    req: E,
-}
-
-impl<E: ExternalBanCheckRequests> ExternalBanCheck<E> {
-    pub fn new(req: E) -> Self {
-        Self {
-            cache: Arc::new(Mutex::new(TtlCache::new(Duration::from_secs(10)))),
-            req,
-        }
-    }
-}
-
-impl<E: ExternalBanCheckRequests> BanCheck for ExternalBanCheck<E> {
-    fn check_ip_banned(&mut self, ip_addr: IpAddr) -> BanCheckResponse {
-        {
-            let mut handle = self.cache.lock();
-            if let Some(res) = handle.cache_get(&ip_addr) {
-                return *res;
-            } else {
-                handle.cache_set(ip_addr, BanCheckResponse::Pending);
-            }
-        }
-
-        let req = self.req.req_ip_banned(ip_addr);
-        let cache = self.cache.clone();
-        tokio::spawn(async move {
-            let res = req.await;
-            let mut handle = cache.lock();
-            handle.cache_set(
-                ip_addr,
-                if res {
-                    BanCheckResponse::Banned
-                } else {
-                    BanCheckResponse::Allowed
-                },
-            );
-        });
-
-        BanCheckResponse::Pending
-    }
-
-    fn ban_ip(&mut self, ip_addr: IpAddr, ban: &Ban) {
-        self.cache
-            .lock()
-            .cache_set(ip_addr, BanCheckResponse::Banned);
-        let req = self.req.req_ban_ip(ip_addr, ban);
-
-        tokio::spawn(req);
-    }
-
-    fn unban_ip(&mut self, ip_addr: IpAddr) {
-        self.cache
-            .lock()
-            .cache_set(ip_addr, BanCheckResponse::Allowed);
-        let req = self.req.req_unban_ip(ip_addr);
-
-        tokio::spawn(req);
-    }
-
-    fn clear_all_bans(&mut self) {
-        self.cache.lock().cache_clear();
-        let req = self.req.req_clear_all_bans();
-
-        tokio::spawn(req);
-    }
 }
 
 #[cfg(test)]
