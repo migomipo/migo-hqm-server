@@ -160,8 +160,9 @@ impl BanCheck for InMemoryBanCheck {
 /// A ban is appended to the file and /clearbans empties it, so the file is never left half
 /// written, and servers sharing it don't overwrite each other's bans. /unban writes the file
 /// without that address's lines to a new file and renames it over the old one. Other lines, such
-/// as comments, are kept. The file is reloaded when it changes, whether another server or someone
-/// editing it changed it.
+/// as comments, are kept. Servers make these changes while holding a lock on a `.lock` file next
+/// to the ban file, so they never make them at the same time. The file is reloaded when it
+/// changes, whether another server or someone editing it changed it.
 ///
 /// All reading and writing of the file happens in order in one background task, so that a
 /// reload never undoes a change this server has made but not yet written.
@@ -368,6 +369,20 @@ async fn sync_ban_file(path: &Path, state: &Mutex<BanFileState>) {
             std::mem::take(&mut state.reload_requested),
         )
     };
+    let lock = if changes.is_empty() {
+        None
+    } else {
+        match BanFileLock::acquire(path).await {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                warn!(
+                    "Could not lock {}, changing the bans without the lock: {e}",
+                    lock_path(path).display()
+                );
+                None
+            }
+        }
+    };
     for change in changes {
         match change {
             BanFileChange::Ban(ip_addr, ban) => {
@@ -399,6 +414,7 @@ async fn sync_ban_file(path: &Path, state: &Mutex<BanFileState>) {
             }
         }
     }
+    drop(lock);
     if reload {
         match read_ban_file(path).await {
             Ok(bans) => state.lock().reloaded(bans, Timestamp::now()),
@@ -407,6 +423,47 @@ async fn sync_ban_file(path: &Path, state: &Mutex<BanFileState>) {
                 path.display()
             ),
         }
+    }
+}
+
+/// The lock file next to a ban file, such as `ban.txt.lock` for `ban.txt`.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// The lock that servers sharing a ban file hold while they change it, so that no server appends
+/// a ban between another server reading the file for /unban and renaming the new file over it.
+/// Appends on NFS also need it, as NFS does not append atomically.
+///
+/// The lock is on a separate file, since /unban replaces the ban file, and since on SMB shares a
+/// locked file can't be read or written through any other handle. The lock file is left in place,
+/// as removing it would let two servers lock different files.
+struct BanFileLock(std::fs::File);
+
+impl BanFileLock {
+    /// Waits until the lock is free and takes it.
+    async fn acquire(path: &Path) -> Result<Self, tokio::io::Error> {
+        let lock_path = lock_path(path);
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)?;
+            file.lock()?;
+            Ok(Self(file))
+        })
+        .await
+        .map_err(tokio::io::Error::other)?
+    }
+}
+
+impl Drop for BanFileLock {
+    fn drop(&mut self) {
+        // Closing the file releases the lock too, but on Windows not always right away.
+        let _ = self.0.unlock();
     }
 }
 
@@ -840,7 +897,7 @@ mod tests {
             file_text(&path) == "# Cheaters\r\n2.2.2.2\r\n"
         })
         .await;
-        assert_eq!(folder.files(), ["ban.txt"]);
+        assert_eq!(folder.files(), ["ban.txt", "ban.txt.lock"]);
 
         // The rewritten file is still watched.
         std::fs::write(&path, "3.3.3.3\n").unwrap();
@@ -848,6 +905,32 @@ mod tests {
             bans.check_ip_banned(ip("3.3.3.3")) == BanCheckResponse::Banned
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn changes_wait_while_another_server_holds_the_lock() {
+        let folder = TestFolder::new();
+        let path = folder.file();
+        let mut bans = FileBanCheck::new(path.clone()).await.unwrap();
+        let other_server = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path(&path))
+            .unwrap();
+        other_server.lock().unwrap();
+
+        bans.ban_ip(ip("1.1.1.1"), &ban(None));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(file_text(&path), "");
+        // The ban is in force while it waits to be written.
+        assert_eq!(
+            bans.check_ip_banned(ip("1.1.1.1")),
+            BanCheckResponse::Banned
+        );
+
+        other_server.unlock().unwrap();
+        eventually("the ban is written", || !file_text(&path).is_empty()).await;
     }
 
     #[tokio::test]
