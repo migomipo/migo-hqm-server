@@ -56,7 +56,7 @@ The `service` setting of older versions has been removed: `/serverrestart` needs
 | supervised       | (optional) If true, /serverrestart shuts the server down and exits with code 75, so that a supervisor such as systemd or Docker starts it again. Default is true when the server runs from the `hqm@.service` unit (see "Running on Linux with systemd"), and false otherwise. |
 | replay_endpoint  | If configured (and replays are enabled), the server will send the replay data as a HTTP POST request (multipart form) to the given URL when matches end.                                               |
 | replay_directory | If configured (and replays are enabled), the server will save replays in this directory. Ignored if replay_endpoint is set.                                                                            |
-| ban_file         | If configured, stores and loads banned IPs in a text file located in this path. The text file will automatically be reloaded from disk if modified.                                                    |
+| ban_file         | If configured, stores and loads banned IPs in a text file located in this path. The text file will automatically be reloaded from disk if modified. Several servers can share one file: a ban on one of them also kicks the player from the others. |
 
 ### Game
 

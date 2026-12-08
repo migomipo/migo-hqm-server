@@ -1193,6 +1193,42 @@ impl HQMServer {
         }
     }
 
+    /// Kicks the connected players whose address has been banned from outside this server, such
+    /// as by another server sharing the same ban file.
+    fn kick_banned_players<B: GameMode>(&mut self, behaviour: &mut B) {
+        if !self.ban.take_bans_added() {
+            return;
+        }
+        let connected: smallvec::SmallVec<[_; 8]> = self
+            .state
+            .player_message_state
+            .players
+            .iter_players()
+            .filter_map(|(player_id, player)| match &player.data {
+                ServerPlayerData::NetworkPlayer { data } => Some((player_id, data.addr.ip())),
+                ServerPlayerData::Bot { .. } => None,
+            })
+            .collect();
+        for (player_id, ip) in connected {
+            if self.ban.check_ip_banned(ip) != BanCheckResponse::Banned {
+                continue;
+            }
+            let Some(player_name) =
+                self.disconnect_player(player_id, ExitReason::AdminKicked, behaviour)
+            else {
+                continue;
+            };
+            info!(
+                "{} was kicked, as their address {ip} has been banned",
+                who(&player_name, player_id)
+            );
+            let chat_msg = format!("{player_name} banned");
+            self.state
+                .player_message_state
+                .add_server_chat_message(chat_msg);
+        }
+    }
+
     fn advance_tick<B: GameMode>(&mut self, behaviour: &mut B) -> Option<TickOutput> {
         // A new game asked for in after_tick starts here, so that the tick it was asked for in
         // is still sent and recorded as part of the old game.
@@ -1210,6 +1246,7 @@ impl HQMServer {
         }
 
         self.remove_inactive_players(behaviour);
+        self.kick_banned_players(behaviour);
         self.start_requested_game(behaviour);
         behaviour.before_tick(&mut self.context());
         self.start_requested_game(behaviour);
@@ -1858,6 +1895,68 @@ mod tests {
     use crate::gamemode::{BotLifetime, ServerPlayerType};
     use crate::players::{MAX_PLAYERS, ServerPlayer};
     use crate::server::test_server::{EmptyGameMode, Received, TestServer, chats, received};
+
+    /// Bans that a test can add to as if another server sharing them had banned someone.
+    #[derive(Clone, Default)]
+    struct OutsideBans {
+        bans: Rc<std::cell::RefCell<std::collections::HashSet<IpAddr>>>,
+        added: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl OutsideBans {
+        fn ban_from_outside(&self, ip_addr: IpAddr) {
+            self.bans.borrow_mut().insert(ip_addr);
+            self.added.set(true);
+        }
+    }
+
+    impl BanCheck for OutsideBans {
+        fn check_ip_banned(&mut self, ip_addr: IpAddr) -> BanCheckResponse {
+            if self.bans.borrow().contains(&ip_addr) {
+                BanCheckResponse::Banned
+            } else {
+                BanCheckResponse::Allowed
+            }
+        }
+
+        fn ban_ip(&mut self, ip_addr: IpAddr) {
+            self.bans.borrow_mut().insert(ip_addr);
+        }
+
+        fn clear_all_bans(&mut self) {
+            self.bans.borrow_mut().clear();
+        }
+
+        fn take_bans_added(&mut self) -> bool {
+            self.added.replace(false)
+        }
+    }
+
+    #[test]
+    fn connected_players_banned_from_outside_are_kicked() {
+        let mut t = TestServer::new(EmptyGameMode);
+        let bans = OutsideBans::default();
+        t.server.ban = Box::new(bans.clone());
+        let banned = t.join("Banned");
+        let kept = t.join("Kept");
+        // Test players all connect from 127.0.0.1, so one is moved to another address.
+        let players = &mut t.server.state.player_message_state.players;
+        if let ServerPlayerData::NetworkPlayer { data } =
+            &mut players.get_player_mut(kept).unwrap().data
+        {
+            data.addr = SocketAddr::from(([10, 0, 0, 1], 1));
+        }
+        t.take_chats(kept);
+
+        t.tick();
+        assert!(t.ctx().players.get(banned).is_some());
+
+        bans.ban_from_outside(IpAddr::from([127, 0, 0, 1]));
+        t.tick();
+        assert!(t.ctx().players.get(banned).is_none());
+        assert!(t.ctx().players.get(kept).is_some());
+        assert_eq!(t.take_chats(kept), ["Banned banned"]);
+    }
 
     fn network_player() -> ServerPlayer {
         ServerPlayer::new_network_player(
